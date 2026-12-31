@@ -332,6 +332,98 @@ static bool test_dfg_mba_support(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_stream(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	RStrBuf *expr = r_strbuf_new ("x1");
+	int i, j, k;
+	for (i = 0; i < 140; i++) {
+		r_strbuf_append (expr, ",x2,x3,^,+,-1,x2,x3,^,*,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x0,="), "large linear signature");
+	// Expand the falling factorial x*(x-1)*...*(x-14) before scaling.
+	// 15! contains eleven factors of two, so 2^53 is sufficient, but
+	// 2^52 is not (for example, at x=15).
+	ut64 coeff[16] = {1};
+	for (i = 0; i < 15; i++) {
+		for (j = i + 1; j > 0; j--) {
+			coeff[j] = coeff[j - 1] - i * coeff[j];
+		}
+		coeff[0] *= 0 - (ut64)i;
+	}
+	for (k = 0; k < 3; k++) {
+		r_strbuf_set (expr, "3,x1,*,7,+");
+		for (i = 0; i < 16; i++) {
+			const ut64 c = coeff[i] << (k == 2? 52: 53);
+			if (!c) {
+				continue;
+			}
+			r_strbuf_appendf (expr, ",%"PFMT64u, c);
+			for (j = 0; j < i; j++) {
+				r_strbuf_append (expr, ",x1,*");
+			}
+			if (k == 1) {
+				r_strbuf_append (expr, ",x2,*");
+			}
+			r_strbuf_append (expr, ",+");
+		}
+		r_strbuf_append (expr, ",x0,=");
+		const char *input = r_strbuf_get (expr);
+		mu_assert_true (filter_is (anal, input, "x0", k == 2? input: "x1,0x3,*,0x7,+,x0,="), "bounded polynomial proof");
+	}
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_semilinear(void) {
+	static const struct {
+		const char *expr;
+		const char *expected;
+	} cases[] = {
+		{ "x1,0x123456789abcdef0,^,1111,*", "x1,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,+,0x123456789abcdef0,&", NULL },
+		{ "x1,0x457,|,1111,*", "x1,0x457,|,0x457,*,x0,=" },
+	};
+	// Add a masked Boolean zero using the identity OR + AND = a + b.
+	const char *zero = ",x2,0xabcdef,&,x3,0x12345678,^,|,+,x2,0xabcdef,&,x3,0x12345678,^,&,+,-1,x2,0xabcdef,&,*,+,-1,x3,0x12345678,^,*,+";
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	RStrBuf *expr = r_strbuf_new (NULL);
+	for (unsigned i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		r_strbuf_set (expr, cases[i].expr);
+		for (int j = 0; j < 12; j++) {
+			r_strbuf_append (expr, zero);
+		}
+		r_strbuf_append (expr, ",x0,=");
+		const char *input = r_strbuf_get (expr);
+		mu_assert_true (filter_is (anal, input, "x0", cases[i].expected? cases[i].expected: input), "exact masked profiles or conservative carry fallback");
+	}
+	r_anal_use (anal, "x86");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_strbuf_set (expr, "ebx,0x87654321,^,0x80000000,*");
+	for (int j = 0; j < 12; j++) {
+		r_strbuf_append (expr, ",ecx,0xabcdef,&,edx,0x12345678,^,|,+,ecx,0xabcdef,&,edx,0x12345678,^,&,+,-1,ecx,0xabcdef,&,*,+,-1,edx,0x12345678,^,*,+");
+	}
+	r_strbuf_append (expr, ",eax,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "eax", "ebx,0x1,^,0x80000000,*,eax,="), "32-bit annihilated high columns");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_guarded(void) {
 	static const struct {
 		const char *expr;
@@ -805,6 +897,8 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_fold_operand_names);
 	mu_run_test (test_dfg_mba);
 	mu_run_test (test_dfg_mba_support);
+	mu_run_test (test_dfg_mba_stream);
+	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
 	mu_run_test (test_dfg_mba_memory);
