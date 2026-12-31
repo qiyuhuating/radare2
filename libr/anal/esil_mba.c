@@ -1981,6 +1981,341 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 	return out;
 }
 
+// Long uniform linear expressions need neither a node per operation nor a
+// term per intermediate. The stack carries whole-word signatures, and
+// bitwise operations are admitted only on bit-local Boolean values.
+#define MBA_POLY_SIDE 16
+typedef enum { MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY } MbaStreamKind;
+typedef struct {
+	ut64 rows[MBA_POLY_SIDE * MBA_POLY_SIDE];
+	MbaStreamKind kind;
+	unsigned arity;
+	ut8 degree[2];
+	bool dense;
+} MbaStreamValue;
+
+static ut64 mba_stream_row(const MbaStreamValue *v, unsigned row, ut64 scalar) {
+	return v->kind == MBA_STREAM_LINEAR? v->rows[row & ((1U << v->arity) - 1)]
+		: v->kind == MBA_STREAM_BOOL? 0 - ((scalar >> row) & 1): scalar;
+}
+
+static ut64 mba_poly_at(const MbaStreamValue *v, unsigned x, unsigned y) {
+	if (v->kind == MBA_STREAM_CONST) {
+		return x || y? 0: v->rows[0];
+	}
+	return v->dense? v->rows[y * MBA_POLY_SIDE + x]
+		: x == v->degree[0] && y == v->degree[1]? v->rows[0]: 0;
+}
+
+static bool mba_poly_op(MbaStreamValue *a, const MbaStreamValue *b, char op, int *budget) {
+	const bool ad = a->kind == MBA_STREAM_POLY && a->dense;
+	const bool bd = b->kind == MBA_STREAM_POLY && b->dense;
+	const unsigned ax = a->kind == MBA_STREAM_POLY? a->degree[0]: 0;
+	const unsigned ay = a->kind == MBA_STREAM_POLY? a->degree[1]: 0;
+	const unsigned bx = b->kind == MBA_STREAM_POLY? b->degree[0]: 0;
+	const unsigned by = b->kind == MBA_STREAM_POLY? b->degree[1]: 0;
+	const unsigned dx = op == '*'? ax + bx: R_MAX (ax, bx);
+	const unsigned dy = op == '*'? ay + by: R_MAX (ay, by);
+	if (dx >= MBA_POLY_SIDE || dy >= MBA_POLY_SIDE) {
+		return false;
+	}
+	if (!ad && !bd && (op == '*' || (ax == bx && ay == by))) {
+		mba_eval (op, a->rows[0], b->rows[0], &a->rows[0]);
+		a->dense = false;
+	} else if (op == '*') {
+		// Charge formal rectangular work, even for sparse zero coefficients.
+		const int cost = (ad? (ax + 1) * (ay + 1): 1) * (bd? (bx + 1) * (by + 1): 1);
+		if ((*budget -= cost) < 0) {
+			return false;
+		}
+		ut64 tmp[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
+		for (unsigned y = ad? 0: ay; y <= ay; y++) {
+			for (unsigned x = ad? 0: ax; x <= ax; x++) {
+				const ut64 c = mba_poly_at (a, x, y);
+				if (!c) {
+					continue;
+				}
+				for (unsigned j = bd? 0: by; j <= by; j++) {
+					for (unsigned i = bd? 0: bx; i <= bx; i++) {
+						tmp[(y + j) * MBA_POLY_SIDE + x + i] += c * mba_poly_at (b, i, j);
+					}
+				}
+			}
+		}
+		memcpy (a->rows, tmp, sizeof (tmp));
+		a->dense = true;
+	} else {
+		// Materialize the left stack slot once, then accumulate the other.
+		if (!ad) {
+			const ut64 c = a->rows[0];
+			memset (a->rows, 0, sizeof (a->rows));
+			a->rows[ay * MBA_POLY_SIDE + ax] = c;
+		}
+		if (op == '-') {
+			for (unsigned y = 0; y <= ay; y++) {
+				for (unsigned x = 0; x <= ax; x++) {
+					const unsigned i = y * MBA_POLY_SIDE + x;
+					a->rows[i] = 0 - a->rows[i];
+				}
+			}
+		}
+		for (unsigned y = bd? 0: by; y <= by; y++) {
+			for (unsigned x = bd? 0: bx; x <= bx; x++) {
+				a->rows[y * MBA_POLY_SIDE + x] += mba_poly_at (b, x, y);
+			}
+		}
+		a->dense = true;
+	}
+	a->kind = MBA_STREAM_POLY;
+	a->degree[0] = dx;
+	a->degree[1] = dy;
+	return true;
+}
+
+static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, bool polynomial, MbaStreamValue *stack, int capacity) {
+	if (state->zero_extend || (target->size != 32 && target->size != 64)) {
+		return NULL;
+	}
+	// No mutation of the caller's graph or register discovery order on failure.
+	MbaState scratch = { .gprs = state->gprs, .bits = target->size, .mask = state->mask };
+	MbaReg *inputs[MBA_PACKED_INPUTS];
+	static const ut64 columns[] = {
+		0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
+		0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL
+	};
+	int depth = 0, nin = 0, ops = 0, steps = 0, budget = 65536;
+	RStrs input = r_strs_from (expr);
+	while (!r_strs_empty (input)) {
+		if (++steps > 8192) {
+			return NULL;
+		}
+		RStrs token;
+		r_strs_split (input, ',', &token, &input);
+		if (r_strs_empty (token)) {
+			return NULL;
+		}
+		const char ch = *token.a;
+		const size_t len = r_strs_len (token);
+		if (islower ((ut8)ch)) {
+			// The only write may be to the requested register, at the end.
+			if (r_strs_equals_str (token, reg) && r_strs_equals_str (input, "=")) {
+				if (depth != 1) {
+					return NULL;
+				}
+				break;
+			}
+			MbaReg *slot = mba_reg (&scratch, token);
+			if (!slot || slot->item->type != R_REG_TYPE_GPR || slot->item->size != target->size || slot->item->offset % 8 || depth == capacity) {
+				return NULL;
+			}
+			int j;
+			for (j = 0; j < nin && inputs[j] != slot; j++) {}
+			if (j == nin) {
+				if (nin == (polynomial? 2: MBA_PACKED_INPUTS)) {
+					return NULL;
+				}
+				inputs[nin++] = slot;
+			}
+			MbaStreamValue *v = &stack[depth++];
+			if (polynomial) {
+				v->kind = MBA_STREAM_POLY;
+				v->degree[0] = j == 0;
+				v->degree[1] = j == 1;
+				v->dense = false;
+				v->rows[0] = 1;
+			} else {
+				v->kind = MBA_STREAM_BOOL;
+				v->rows[0] = columns[j];
+			}
+			continue;
+		}
+		if (isdigit ((ut8)ch) || (ch == '-' && r_strs_equals_str (token, "-1"))) {
+			RStrs magnitude = token;
+			const bool negative = ch == '-';
+			magnitude.a += negative;
+			bool error;
+			const ut64 n = r_strs_tonum (magnitude, r_strs_startswith (magnitude, "0x")? 16: 10, &error);
+			if (error || strchr ("uUlL", r_strs_lastch (token)) || depth == capacity) {
+				return NULL;
+			}
+			stack[depth].kind = MBA_STREAM_CONST;
+			stack[depth++].rows[0] = (negative? 0 - n: n) & state->mask;
+			continue;
+		}
+		if (depth < 2 || len != 1 || !strchr ("+-*&|^", ch)) {
+			return NULL;
+		}
+		MbaStreamValue *b = &stack[--depth], *a = &stack[depth - 1];
+		const ut64 x = a->rows[0], y = b->rows[0];
+		ops++;
+		if (a->kind == MBA_STREAM_CONST && b->kind == MBA_STREAM_CONST) {
+			if (!mba_eval (ch, x, y, &a->rows[0])) {
+				return NULL;
+			}
+			a->rows[0] &= state->mask;
+			continue;
+		}
+		if (ch == '&' || ch == '|' || ch == '^') {
+			if (polynomial || a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR
+					|| (a->kind == MBA_STREAM_CONST && x && x != state->mask)
+					|| (b->kind == MBA_STREAM_CONST && y && y != state->mask)) {
+				return NULL;
+			}
+			const ut64 lhs = a->kind == MBA_STREAM_BOOL? x: x? UT64_MAX: 0;
+			const ut64 rhs = b->kind == MBA_STREAM_BOOL? y: y? UT64_MAX: 0;
+			mba_eval (ch, lhs, rhs, &a->rows[0]);
+			a->kind = MBA_STREAM_BOOL;
+			continue;
+		}
+		if (polynomial) {
+			if (!mba_poly_op (a, b, ch, &budget)) {
+				return NULL;
+			}
+			continue;
+		}
+		if (ch == '*' && a->kind != MBA_STREAM_CONST && b->kind != MBA_STREAM_CONST) {
+			return NULL;
+		}
+		// Expand earlier signatures periodically when new variables appear.
+		const unsigned rows = 1U << nin;
+		if (a->kind == MBA_STREAM_LINEAR && a->arity < (unsigned)nin) {
+			const unsigned prev = 1U << a->arity;
+			for (unsigned row = prev; row < rows; row += prev) {
+				memcpy (a->rows + row, a->rows, prev * sizeof (ut64));
+			}
+			a->arity = nin;
+		}
+		for (unsigned row = 0; row < rows; row++) {
+			ut64 result;
+			mba_eval (ch, mba_stream_row (a, row, x), mba_stream_row (b, row, y), &result);
+			a->rows[row] = result & state->mask;
+		}
+		a->kind = MBA_STREAM_LINEAR;
+		a->arity = nin;
+	}
+	if (!r_strs_equals_str (input, "=") || depth != 1 || ops < 2) {
+		return NULL;
+	}
+	ut64 coef[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
+	const unsigned rows = 1U << nin;
+	if (polynomial && stack[0].kind == MBA_STREAM_POLY) {
+		const unsigned dx = stack[0].degree[0], dy = stack[0].degree[1];
+		// T[n][k] = Delta^k(x^n) at zero = k! S(n,k). This transform
+		// computes all Newton coefficients without modular division.
+		// Higher coefficients vanish iff the word polynomial is affine on
+		// every integer input, not merely on the evaluated sample points.
+		ut64 t[MBA_POLY_SIDE][MBA_POLY_SIDE] = {{1}};
+		for (unsigned n = 1; n <= R_MAX (dx, dy); n++) {
+			for (unsigned k = 1; k <= n; k++) {
+				t[n][k] = k * (t[n - 1][k] + t[n - 1][k - 1]);
+			}
+		}
+		ut64 tmp[MBA_POLY_SIDE][MBA_POLY_SIDE] = {{0}};
+		for (unsigned y = 0; y <= dy; y++) {
+			for (unsigned x = 0; x <= dx; x++) {
+				const ut64 c = mba_poly_at (&stack[0], x, y);
+				for (unsigned k = 0; c && k <= x; k++) {
+					tmp[y][k] += c * t[x][k];
+				}
+			}
+		}
+		for (unsigned y = 0; y <= dy; y++) {
+			for (unsigned x = 0; x <= dx; x++) {
+				for (unsigned k = 0; tmp[y][x] && k <= y; k++) {
+					coef[k * MBA_POLY_SIDE + x] += tmp[y][x] * t[y][k];
+				}
+			}
+		}
+		for (unsigned y = 0; y <= dy; y++) {
+			for (unsigned x = 0; x <= dx; x++) {
+				if (x + y > 1 && (coef[y * MBA_POLY_SIDE + x] & state->mask)) {
+					return NULL;
+				}
+			}
+		}
+	} else if (polynomial) {
+		coef[0] = stack[0].rows[0];
+	} else {
+		for (unsigned row = 0; row < rows; row++) {
+			coef[row] = mba_stream_row (&stack[0], row, stack[0].rows[0]);
+		}
+		// Invert the signature over the subset lattice. Each nonconstant AND
+		// basis element contributes minus one on its selected columns.
+		for (unsigned i = 1; i < rows; i *= 2) {
+			for (unsigned j = 0; j < rows; j++) {
+				if (j & i) {
+					coef[j] -= coef[j ^ i];
+				}
+			}
+		}
+	}
+	MbaTerm terms[MBA_TERMS];
+	MbaAlgebra alg = { .terms = terms, .mask = state->mask, .nnodes = 1, .budget = MBA_PRODUCTS };
+	alg.nodes[0].cost = UT8_MAX;
+	for (int i = 0; i < nin; i++) {
+		alg.atoms[alg.natoms++] = alg.nnodes;
+		alg.nodes[alg.nnodes++] = (MbaNode){ .op = 'i', .input = inputs[i]->item->name };
+	}
+	MbaForm p = { .constant = coef[0] & alg.mask };
+	if (polynomial) {
+		if (nin > 0) {
+			mba_accumulate (&alg, &p, (MbaTerm){ 1, alg.mask, coef[1] });
+		}
+		if (nin > 1) {
+			mba_accumulate (&alg, &p, (MbaTerm){ 2, alg.mask, coef[MBA_POLY_SIDE] });
+		}
+	} else {
+		for (unsigned i = 1; i < rows; i++) {
+			mba_accumulate (&alg, &p, (MbaTerm){ i, alg.mask, 0 - coef[i] });
+		}
+	}
+	ut16 id = mba_extract (&alg, &p, 0);
+	if (polynomial && !alg.failed) {
+		// Modular coefficients need not be represented as signed magnitudes.
+		// Compare a direct affine result to the factored normal form.
+		ut16 direct = 0;
+		for (int i = 0; i < nin; i++) {
+			const ut64 c = coef[i? MBA_POLY_SIDE: 1] & alg.mask;
+			if (!c) {
+				continue;
+			}
+			ut16 term = alg.atoms[i];
+			if (c != 1) {
+				term = mba_intern (&alg, '*', term, mba_number (&alg, c), 0);
+			}
+			direct = direct? mba_intern (&alg, '+', direct, term, 0): term;
+		}
+		if (p.constant || !direct) {
+			const ut16 c = mba_number (&alg, p.constant);
+			direct = direct? mba_intern (&alg, '+', direct, c, 0): c;
+		}
+		if (direct && (!id || alg.nodes[direct].cost < alg.nodes[id].cost)) {
+			id = direct;
+		}
+	}
+	if (!id || alg.failed || alg.nodes[id].cost >= ops || alg.nodes[id].cost == UT8_MAX) {
+		return NULL;
+	}
+	RStrBuf *out = r_strbuf_new (NULL);
+	if (out && mba_emit (alg.nodes, id, out, 0) && r_strbuf_appendf (out, ",%s,=", reg)) {
+		return out;
+	}
+	r_strbuf_free (out);
+	return NULL;
+}
+
+static RStrBuf *mba_stream(const MbaState *state, const RRegItem *target, const char *expr, const char *reg) {
+	const bool polynomial = !strpbrk (expr, "&|^");
+	const int capacity = polynomial? 128: 64;
+	MbaStreamValue *stack = R_NEWS (MbaStreamValue, capacity);
+	if (!stack) {
+		return NULL;
+	}
+	RStrBuf *out = mba_stream_kind (state, target, expr, reg, polynomial, stack, capacity);
+	free (stack);
+	return out;
+}
+
 R_IPI RStrBuf *r_anal_esil_mba_filter(RReg *regs, const char *expr, const char *reg, bool *try_dfg) {
 	MbaStep trace[MBA_STEPS];
 	MbaState state = { .trace = trace, .gprs = r_reg_regset_get (regs, R_REG_TYPE_GPR), .nnodes = 1, .budget = MBA_PRODUCTS,
@@ -1999,6 +2334,17 @@ R_IPI RStrBuf *r_anal_esil_mba_filter(RReg *regs, const char *expr, const char *
 	state.zero_extend = mba_final_low_alias (&state, target->item, expr, reg);
 	state.bits = state.zero_extend || target->item->size == 32? 32: 64;
 	state.mask = r_num_bitmask (state.bits);
+	// Long pure expressions can exhaust the graph even with shallow stacks.
+	// Avoid the streaming setup for ordinary mixed instruction windows.
+	const size_t length = strlen (expr);
+	const bool streamed = length >= 256 && strchr (expr, '=') == expr + length - 1
+		&& (length >= 1024 || !strpbrk (expr, "&|^"));
+	if (streamed) {
+		RStrBuf *out = mba_stream (&state, target->item, expr, reg);
+		if (out) {
+			return out;
+		}
+	}
 	// Replay only masks not covered by previously visited branch sites.
 	// Constant branches and nested skipped arms do not consume a choice.
 	unsigned covered = 0;
@@ -2017,6 +2363,12 @@ R_IPI RStrBuf *r_anal_esil_mba_filter(RReg *regs, const char *expr, const char *
 		}
 		const ut16 value = mba_path (&state, target, expr, choices);
 		if (!value || target->item->size < 32 || (state.nguards && state.memory)) {
+			if (!streamed && !state.npaths && !state.nguards && (state.incomplete || state.nsteps == MBA_STEPS)) {
+				RStrBuf *out = mba_stream (&state, target->item, expr, reg);
+				if (out) {
+					return out;
+				}
+			}
 			return mba_fallback (&state, expr);
 		}
 		written |= target->written;
