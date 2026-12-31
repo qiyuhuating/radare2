@@ -889,6 +889,21 @@ static bool test_dfg_mba_review_compatibility(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_machine_cone(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "0x4,w0,|,w0,=,w0,x0,=,w0,w0,=,w0,x0,=,1,x0,<<,x0,=,x0,x1,+,x0,=,0x1,x0,+,x0,=", "x0", "x1,x0,0x80000000fffffffb,&,0x2,*,+,0x9,+,x0,="), "masked arithmetic through machine register assignments");
+	mu_assert_true (filter_is (anal, "0x1,w0,&,w0,=,w0,x0,=,w0,0,-,w0,=,w0,x0,=,31,w0,>>,w0,=,w0,x0,=,w0,w0,=,w0,x0,=,0x1,x0,&,x0,=", "x0", "x0,0x1,&,x0,="), "finite carry-dependent bit");
+	mu_assert_true (filter_is (anal, "31,w0,>>,w0,=,w0,x0,=,0xff,w0,&,w0,=,w0,x0,=,0xff,x0,&,x0,=", "x0", "0x1f,x0,LSR,0x1,&,x0,="), "known-zero mask elimination");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 int main(int argc, char **argv) {
 	mu_run_test (test_filter_regs);
 	mu_run_test (test_lemon_const_folder);
@@ -899,6 +914,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_support);
 	mu_run_test (test_dfg_mba_stream);
 	mu_run_test (test_dfg_mba_semilinear);
+	mu_run_test (test_dfg_mba_machine_cone);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
 	mu_run_test (test_dfg_mba_memory);
