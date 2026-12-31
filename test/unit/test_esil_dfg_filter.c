@@ -381,6 +381,49 @@ static bool test_dfg_mba_stream(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_semilinear(void) {
+	static const struct {
+		const char *expr;
+		const char *expected;
+	} cases[] = {
+		{ "x1,0x123456789abcdef0,^,1111,*", "x1,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,+,0x123456789abcdef0,&", NULL },
+		{ "x1,0x457,|,1111,*", "x1,0x457,|,0x457,*,x0,=" },
+	};
+	// Add a masked Boolean zero using the identity OR + AND = a + b.
+	const char *zero = ",x2,0xabcdef,&,x3,0x12345678,^,|,+,x2,0xabcdef,&,x3,0x12345678,^,&,+,-1,x2,0xabcdef,&,*,+,-1,x3,0x12345678,^,*,+";
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	RStrBuf *expr = r_strbuf_new (NULL);
+	for (unsigned i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		r_strbuf_set (expr, cases[i].expr);
+		for (int j = 0; j < 12; j++) {
+			r_strbuf_append (expr, zero);
+		}
+		r_strbuf_append (expr, ",x0,=");
+		const char *input = r_strbuf_get (expr);
+		mu_assert_true (filter_is (anal, input, "x0", cases[i].expected? cases[i].expected: input), "exact masked profiles or conservative carry fallback");
+	}
+	r_anal_use (anal, "x86");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_strbuf_set (expr, "ebx,0x87654321,^,0x80000000,*");
+	for (int j = 0; j < 12; j++) {
+		r_strbuf_append (expr, ",ecx,0xabcdef,&,edx,0x12345678,^,|,+,ecx,0xabcdef,&,edx,0x12345678,^,&,+,-1,ecx,0xabcdef,&,*,+,-1,edx,0x12345678,^,*,+");
+	}
+	r_strbuf_append (expr, ",eax,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "eax", "ebx,0x1,^,0x80000000,*,eax,="), "32-bit annihilated high columns");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_guarded(void) {
 	static const struct {
 		const char *expr;
@@ -855,6 +898,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba);
 	mu_run_test (test_dfg_mba_support);
 	mu_run_test (test_dfg_mba_stream);
+	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
 	mu_run_test (test_dfg_mba_memory);

@@ -1987,7 +1987,7 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 #define MBA_POLY_SIDE 16
 typedef enum { MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY } MbaStreamKind;
 typedef struct {
-	ut64 rows[MBA_POLY_SIDE * MBA_POLY_SIDE];
+	ut64 *rows;
 	MbaStreamKind kind;
 	unsigned arity;
 	ut8 degree[2];
@@ -2048,7 +2048,7 @@ static bool mba_poly_op(MbaStreamValue *a, const MbaStreamValue *b, char op, int
 		// Materialize the left stack slot once, then accumulate the other.
 		if (!ad) {
 			const ut64 c = a->rows[0];
-			memset (a->rows, 0, sizeof (a->rows));
+			memset (a->rows, 0, MBA_POLY_SIDE * MBA_POLY_SIDE * sizeof (ut64));
 			a->rows[ay * MBA_POLY_SIDE + ax] = c;
 		}
 		if (op == '-') {
@@ -2072,7 +2072,525 @@ static bool mba_poly_op(MbaStreamValue *a, const MbaStreamValue *b, char op, int
 	return true;
 }
 
-static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, bool polynomial, MbaStreamValue *stack, int capacity) {
+// Semi-linear expressions are sums of scaled bit-local words. Keep their
+// all-zero value and normalized differences for each bit and Boolean input
+// assignment. These are complete columns, never random/sampled acceptance.
+#define MBA_SEMI_VARS 4
+#define MBA_SEMI_BUDGET 2000000
+
+static ut64 mba_semi_delta(const MbaStreamValue *v, const ut64 *data, unsigned row, unsigned bit, unsigned width) {
+	if (v->kind == MBA_STREAM_CONST) {
+		return 0;
+	}
+	row &= (1U << v->arity) - 1;
+	if (!row) {
+		return 0;
+	}
+	if (v->kind == MBA_STREAM_BOOL) {
+		return ((data[row] >> bit) & 1) - ((data[0] >> bit) & 1);
+	}
+	return data[1 + (row - 1) * width + bit];
+}
+
+static bool mba_semi_op(MbaStreamValue *a, const MbaStreamValue *b, char op,
+		unsigned nin, unsigned width, ut64 mask, int *budget) {
+	const unsigned rows = 1U << nin;
+	const ut64 x = a->rows[0], y = b->rows[0];
+	if (op == '&' || op == '|' || op == '^') {
+		if ((*budget -= rows) < 0 || a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR) {
+			return false;
+		}
+		// Descending rows preserve the old truth table when it repeats
+		// across a newly discovered input dimension.
+		for (unsigned r = rows; r-- > 0;) {
+			const ut64 u = a->kind == MBA_STREAM_CONST? x: a->rows[r & ((1U << a->arity) - 1)];
+			const ut64 v = b->kind == MBA_STREAM_CONST? y: b->rows[r & ((1U << b->arity) - 1)];
+			mba_eval (op, u, v, &a->rows[r]);
+		}
+		a->kind = MBA_STREAM_BOOL;
+		a->arity = nin;
+		return true;
+	}
+	if (op == '*' && a->kind != MBA_STREAM_CONST && b->kind != MBA_STREAM_CONST) {
+		return false;
+	}
+	if ((*budget -= (rows - 1) * width) < 0) {
+		return false;
+	}
+	ut64 saved[1 << MBA_SEMI_VARS];
+	const ut64 *old = a->rows;
+	if (a->kind == MBA_STREAM_BOOL) {
+		memcpy (saved, a->rows, (1U << a->arity) * sizeof (ut64));
+		old = saved;
+	}
+	for (unsigned r = rows; --r > 0;) {
+		for (unsigned bit = 0; bit < width; bit++) {
+			const ut64 u = mba_semi_delta (a, old, r, bit, width);
+			const ut64 v = mba_semi_delta (b, b->rows, r, bit, width);
+			a->rows[1 + (r - 1) * width + bit] = op == '*'?
+				(a->kind == MBA_STREAM_CONST? x * v: y * u): v + (op == '-'? 0 - u: u);
+		}
+	}
+	mba_eval (op, x, y, &a->rows[0]);
+	a->rows[0] &= mask;
+	a->kind = MBA_STREAM_LINEAR;
+	a->arity = nin;
+	return true;
+}
+
+// Solve scale*x == value modulo 2^width using the inverse of the odd part.
+// If scale is even, the high unused bits are free; return a low representative.
+static bool mba_semi_unscale(ut64 scale, ut64 value, ut64 mask, ut64 *result) {
+	const unsigned shift = r_bits_ctz64 (scale);
+	if (value & ((1ULL << shift) - 1)) {
+		return false;
+	}
+	const ut64 odd = scale >> shift;
+	ut64 inv = 1;
+	for (int i = 0; i < 6; i++) {
+		inv *= 2 - odd * inv;
+	}
+	*result = ((value >> shift) * inv) & (mask >> shift);
+	return true;
+}
+
+// Recover a scaled masked/complemented variable without expanding its
+// positive and negative columns into separate arithmetic terms.
+static ut16 mba_semi_unary(MbaAlgebra *alg, const MbaStreamValue *v, unsigned width, unsigned atom) {
+	const unsigned row = 1U << atom;
+	ut64 scale = 0;
+	for (unsigned bit = 0; bit < width; bit++) {
+		const ut64 q = alg->mask >> bit;
+		const ut64 c = mba_semi_delta (v, v->rows, row, bit, width) & q;
+		if (c) {
+			scale = c > (q >> 1)? c | ~q: c;
+			break;
+		}
+	}
+	if (!scale) {
+		return mba_number (alg, v->rows[0]);
+	}
+	ut16 best = 0;
+	for (int sign = 0; sign < 2; sign++, scale = 0 - scale) {
+		ut64 live = 0, flip = 0, ambiguous = 0;
+		unsigned bit;
+		for (bit = 0; bit < width; bit++) {
+			const ut64 q = alg->mask >> bit, c = mba_semi_delta (v, v->rows, row, bit, width) & q;
+			const ut64 pos = scale & q, neg = (0 - scale) & q, m = 1ULL << bit;
+			if (!c) {
+				live |= pos? 0: m;
+				continue;
+			}
+			if (c != pos && c != neg) {
+				break;
+			}
+			live |= m;
+			if (c == neg) {
+				if (pos == neg) {
+					ambiguous |= m;
+				} else {
+					flip |= m;
+				}
+			}
+		}
+		if (bit != width) {
+			continue;
+		}
+		ut64 desired;
+		const ut64 forced = live & ~ambiguous & (alg->mask >> r_bits_ctz64 (scale));
+		if (mba_semi_unscale (scale, v->rows[0], alg->mask, &desired)
+				&& !((desired ^ flip) & forced)) {
+			flip = desired;
+		}
+		const ut64 offset = (v->rows[0] - scale * flip) & alg->mask;
+		ut16 id = alg->atoms[atom];
+		// A fixed one outside the live mask is OR, not a separate
+		// AND followed by XOR. Ignore bits annihilated by the scale.
+		flip &= alg->mask >> r_bits_ctz64 (scale);
+		const bool set = !(live & flip);
+		const ut64 kept = live | (set? flip: 0);
+		if (kept != alg->mask) {
+			id = mba_intern (alg, '&', id, mba_number (alg, kept), 0);
+		}
+		if (flip) {
+			id = mba_intern (alg, set? '|': '^', id, mba_number (alg, flip), 0);
+		}
+		if ((scale & alg->mask) != 1) {
+			id = mba_intern (alg, '*', id, mba_number (alg, scale), 0);
+		}
+		if (offset) {
+			id = mba_intern (alg, '+', id, mba_number (alg, offset), 0);
+		}
+		if (id && (!best || alg->nodes[id].cost < alg->nodes[best].cost)) {
+			best = id;
+		}
+	}
+	return best;
+}
+
+// Two residue classes can share one unmasked affine part and a scaled
+// masked or complemented variable. Match both polarities and compare cost.
+static ut16 mba_semi_two(MbaAlgebra *alg, const MbaStreamValue *v, unsigned width, unsigned atom) {
+	ut64 c[2] = {0}, masks[2] = {0}, ambiguous = 0;
+	unsigned n = 0;
+	const unsigned row = 1U << atom;
+	for (unsigned bit = 0; bit < width; bit++) {
+		const ut64 q = alg->mask >> bit, d = mba_semi_delta (v, v->rows, row, bit, width) & q;
+		unsigned j;
+		for (j = 0; j < n; j++) {
+			if (((c[j] ^ d) & q) == 0) {
+				break;
+			}
+		}
+		if (j == n) {
+			if (n == 2) {
+				return 0;
+			}
+			c[n++] = (d > (q >> 1)? d | ~q: d) & alg->mask;
+		}
+		masks[j] |= 1ULL << bit;
+		if (n == 2 && !((c[0] ^ c[1]) & q)) {
+			ambiguous |= 1ULL << bit;
+		}
+	}
+	if (n != 2) {
+		return 0;
+	}
+	ut16 best = 0;
+	for (unsigned orient = 0; orient < 2; orient++) {
+		for (unsigned top = 0; top < 3; top++) {
+			ut64 m = masks[orient ^ 1];
+			ut64 u = c[orient], k = (c[orient ^ 1] - u) & alg->mask;
+			const bool complemented = top != 0;
+			if (complemented) {
+				if (k & 1) {
+					continue;
+				}
+				k = (0 - (k >> 1)) & alg->mask;
+				if (top == 2) {
+					k ^= (alg->mask >> 1) + 1;
+				}
+				u = (u - k) & alg->mask;
+			}
+			ut64 offset = v->rows[0] & alg->mask;
+			if (complemented) {
+				offset = (offset - k * m) & alg->mask;
+				for (ut64 bits = ambiguous; bits; bits &= bits - 1) {
+					const ut64 bit = bits & (0 - bits);
+					const ut64 adjustment = (k * bit * ((m & bit)? UT64_MAX: 1)) & alg->mask;
+					if (adjustment == offset) {
+						m ^= bit;
+						offset = 0;
+						break;
+					}
+				}
+			}
+			const ut16 x = alg->atoms[atom];
+			ut16 id = u? u == 1? x: mba_intern (alg, '*', x, mba_number (alg, u), 0): 0;
+			if (k) {
+				ut16 term = mba_intern (alg, complemented? '^': '&', x, mba_number (alg, m), 0);
+				if (k != 1) {
+					term = mba_intern (alg, '*', term, mba_number (alg, k), 0);
+				}
+				id = id? mba_intern (alg, '+', id, term, 0): term;
+			}
+			if (offset || !id) {
+				const ut16 f = mba_number (alg, offset);
+				id = id? mba_intern (alg, '+', id, f, 0): f;
+			}
+			if (id && (!best || alg->nodes[id].cost < alg->nodes[best].cost)) {
+				best = id;
+			}
+		}
+	}
+	return best;
+}
+
+// Recover one uniform Boolean table with Shannon cofactors. Test exact
+// degenerate, equal and complementary cofactors before expanding two arms.
+static ut16 mba_semi_truth(MbaAlgebra *alg, unsigned table, unsigned nin) {
+	const unsigned all = (1U << (1U << nin)) - 1;
+	if (!table || table == all) {
+		return mba_number (alg, table? alg->mask: 0);
+	}
+	const unsigned half = 1U << (nin - 1), lowmask = (1U << half) - 1;
+	const unsigned lo = table & lowmask, hi = table >> half;
+	if (lo == hi) {
+		return mba_semi_truth (alg, lo, nin - 1);
+	}
+	const ut16 x = alg->atoms[nin - 1];
+	if (!lo && hi == lowmask) {
+		return x;
+	}
+	if (lo == lowmask && !hi) {
+		return mba_intern (alg, '^', x, mba_number (alg, alg->mask), 0);
+	}
+	if ((lo ^ hi) == lowmask) {
+		return mba_intern (alg, '^', x, mba_semi_truth (alg, lo, nin - 1), 0);
+	}
+	if (!lo || hi == lowmask) {
+		return mba_intern (alg, !lo? '&': '|', x, mba_semi_truth (alg, !lo? hi: lo, nin - 1), 0);
+	}
+	const ut16 nx = mba_intern (alg, '^', x, mba_number (alg, alg->mask), 0);
+	if (!hi || lo == lowmask) {
+		return mba_intern (alg, !hi? '&': '|', nx, mba_semi_truth (alg, !hi? lo: hi, nin - 1), 0);
+	}
+	const ut16 a = mba_intern (alg, '&', nx, mba_semi_truth (alg, lo, nin - 1), 0);
+	const ut16 b = mba_intern (alg, '&', x, mba_semi_truth (alg, hi, nin - 1), 0);
+	return mba_intern (alg, '|', a, b, 0);
+}
+
+static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
+		unsigned nin, unsigned width, ut64 scale) {
+	const unsigned rows = 1U << nin, all = (1U << rows) - 1;
+	unsigned profile[64] = {0};
+	ut64 base = 0, forced = 0, wild = 0;
+	for (unsigned bit = 0; bit < width; bit++) {
+		const ut64 q = alg->mask >> bit, pos = scale & q, neg = (0 - scale) & q, m = 1ULL << bit;
+		bool positive = false, negative = false;
+		for (unsigned r = 1; r < rows; r++) {
+			const ut64 d = mba_semi_delta (v, v->rows, r, bit, width) & q;
+			if (!d) {
+				continue;
+			}
+			if (d != pos && d != neg) {
+				return 0;
+			}
+			profile[bit] |= 1U << r;
+			positive |= d == pos;
+			negative |= d == neg;
+		}
+		if (positive && negative && pos != neg) {
+			return 0;
+		}
+		if (!pos) {
+			wild |= m;
+		} else if (pos != neg && profile[bit]) {
+			forced |= m;
+			base |= negative? m: 0;
+		}
+	}
+	ut64 desired;
+	if (mba_semi_unscale (scale, v->rows[0], alg->mask, &desired) && !((desired ^ base) & forced)) {
+		base = desired;
+	}
+	const ut64 offset = (v->rows[0] - scale * base) & alg->mask;
+	for (unsigned bit = 0; bit < width; bit++) {
+		if (base & (1ULL << bit)) {
+			profile[bit] ^= all;
+		}
+	}
+	unsigned pattern[64], count = 0;
+	ut64 masks[64] = {0};
+	for (unsigned bit = 0; bit < width; bit++) {
+		const ut64 m = 1ULL << bit;
+		if (wild & m) {
+			continue;
+		}
+		unsigned j;
+		for (j = 0; j < count && pattern[j] != profile[bit]; j++) {}
+		if (j == count) {
+			pattern[count++] = profile[bit];
+		}
+		masks[j] |= m;
+	}
+	if (!count) {
+		return mba_number (alg, v->rows[0]);
+	}
+	// If every varying bit uses a table or its complement, encode it
+	// as a single masked XOR rather than disjoint Boolean expressions.
+	unsigned first = 0;
+	for (unsigned i = 0; i < count; i++) {
+		if (pattern[i] && pattern[i] != all) {
+			first = pattern[i];
+			break;
+		}
+	}
+	bool pair = first != 0;
+	ut64 live = wild, flip = 0;
+	for (unsigned i = 0; pair && i < count; i++) {
+		if (pattern[i] == all) {
+			flip |= masks[i];
+		} else if (pattern[i] == first || pattern[i] == (first ^ all)) {
+			live |= masks[i];
+			flip |= pattern[i] == first? 0: masks[i];
+		} else if (pattern[i]) {
+			pair = false;
+		}
+	}
+	ut16 id = 0;
+	if (pair) {
+		id = mba_semi_truth (alg, first, nin);
+		const bool set = !(live & flip);
+		const ut64 kept = live | (set? flip: 0);
+		if (kept != alg->mask) {
+			id = mba_intern (alg, '&', id, mba_number (alg, kept), 0);
+		}
+		if (flip) {
+			id = mba_intern (alg, set? '|': '^', id, mba_number (alg, flip), 0);
+		}
+	} else {
+		// Independent truth profiles occupy disjoint bit positions.
+		masks[0] |= wild;
+		for (unsigned i = 0; i < count; i++) {
+			if (!pattern[i]) {
+				continue;
+			}
+			ut16 term = pattern[i] == all? mba_number (alg, masks[i]): mba_semi_truth (alg, pattern[i], nin);
+			if (pattern[i] != all && masks[i] != alg->mask) {
+				term = mba_intern (alg, '&', term, mba_number (alg, masks[i]), 0);
+			}
+			id = id? mba_intern (alg, '|', id, term, 0): term;
+		}
+	}
+	if (!id) {
+		return 0;
+	}
+	if ((scale & alg->mask) != 1) {
+		id = mba_intern (alg, '*', id, mba_number (alg, scale), 0);
+	}
+	if (offset) {
+		id = mba_intern (alg, '+', id, mba_number (alg, offset), 0);
+	}
+	return id;
+}
+
+static ut16 mba_semi_scaled(MbaAlgebra *alg, const MbaStreamValue *v, unsigned nin, unsigned width) {
+	ut64 scale = 0;
+	for (unsigned bit = 0; !scale && bit < width; bit++) {
+		const ut64 q = alg->mask >> bit;
+		for (unsigned r = 1; r < (1U << nin); r++) {
+			const ut64 d = mba_semi_delta (v, v->rows, r, bit, width) & q;
+			if (d) {
+				scale = d > (q >> 1)? d | ~q: d;
+				break;
+			}
+		}
+	}
+	if (!scale) {
+		return mba_number (alg, v->rows[0]);
+	}
+	ut16 id = 0;
+	MbaAlgebra original = *alg;
+	for (unsigned sign = 0; sign < 2; sign++, scale = 0 - scale) {
+		MbaAlgebra trial = original;
+		const ut16 next = mba_semi_profile (&trial, v, nin, width, scale);
+		if (next && !trial.failed && (!id || trial.nodes[next].cost < alg->nodes[id].cost)) {
+			*alg = trial;
+			id = next;
+		}
+	}
+	return id;
+}
+
+// Invert each bit's normalized signature. Coefficients on bit b are only
+// defined modulo 2^(width-b), so join compatible residues across bit positions.
+static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned nin, unsigned width) {
+	if (v->kind == MBA_STREAM_CONST || !nin) {
+		return mba_number (alg, v->rows[0]);
+	}
+	// Syntactic inputs can disappear after cancellation. Detect effective
+	// unary support from the complete normalized signatures.
+	for (unsigned atom = 0; atom < nin; atom++) {
+		bool unary = true;
+		for (unsigned r = 1; unary && r < (1U << nin); r++) {
+			const unsigned ref = r & (1U << atom);
+			if (r == ref) {
+				continue;
+			}
+			for (unsigned bit = 0; bit < width; bit++) {
+				const ut64 q = alg->mask >> bit;
+				if ((mba_semi_delta (v, v->rows, r, bit, width)
+						^ mba_semi_delta (v, v->rows, ref, bit, width)) & q) {
+					unary = false;
+					break;
+				}
+			}
+		}
+		if (unary) {
+			ut16 id = mba_semi_unary (alg, v, width, atom);
+			if (!id) {
+				id = mba_semi_two (alg, v, width, atom);
+			}
+			if (id) {
+				return id;
+			}
+			break;
+		}
+	}
+	MbaAlgebra scaled_alg = *alg;
+	const ut16 scaled = mba_semi_scaled (&scaled_alg, v, nin, width);
+	MbaForm p = { .constant = v->rows[0] & alg->mask };
+	const unsigned rows = 1U << nin;
+	for (unsigned bit = 0; bit < width; bit++) {
+		const ut64 q = alg->mask >> bit, m = 1ULL << bit;
+		ut64 d[1 << MBA_SEMI_VARS] = {0};
+		for (unsigned r = 1; r < rows; r++) {
+			d[r] = mba_semi_delta (v, v->rows, r, bit, width);
+		}
+		for (unsigned i = 1; i < rows; i *= 2) {
+			for (unsigned r = 0; r < rows; r++) {
+				if (r & i) {
+					d[r] -= d[r ^ i];
+				}
+			}
+		}
+		for (unsigned r = 1; r < rows; r++) {
+			const ut64 c = d[r] & q;
+			if (!c) {
+				continue;
+			}
+			unsigned j;
+			for (j = 0; j < p.count; j++) {
+				MbaTerm *term = &alg->terms[j];
+				if (term->factors == r && !((term->coefficient ^ c) & q)) {
+					term->mask |= m;
+					break;
+				}
+			}
+			if (j == p.count) {
+				if (p.count == MBA_TERMS) {
+					if (scaled) {
+						*alg = scaled_alg;
+					}
+					return scaled;
+				}
+				alg->terms[p.count++] = (MbaTerm){ r, m, (c > (q >> 1)? c | ~q: c) & alg->mask };
+			}
+		}
+	}
+	for (unsigned i = 0; i < p.count; i++) {
+		MbaTerm *t = &alg->terms[i];
+		// Extra high bits are irrelevant when their scaled contribution wraps to zero.
+		t->mask |= alg->mask & ~(alg->mask >> r_bits_ctz64 (t->coefficient));
+	}
+	ut16 id = mba_extract (alg, &p, 0);
+	if (!alg->failed) {
+		ut16 direct = 0;
+		for (unsigned i = 0; i < p.count; i++) {
+			const MbaTerm t = alg->terms[i];
+			ut16 node = mba_word_term (alg, t);
+			if (t.coefficient != 1) {
+				node = mba_intern (alg, '*', node, mba_number (alg, t.coefficient), 0);
+			}
+			direct = direct? mba_intern (alg, '+', direct, node, 0): node;
+		}
+		if (p.constant || !direct) {
+			const ut16 c = mba_number (alg, p.constant);
+			direct = direct? mba_intern (alg, '+', direct, c, 0): c;
+		}
+		if (direct && (!id || alg->nodes[direct].cost < alg->nodes[id].cost)) {
+			id = direct;
+		}
+	}
+	if (scaled && (!id || alg->failed || scaled_alg.nodes[scaled].cost < alg->nodes[id].cost)) {
+		*alg = scaled_alg;
+		return scaled;
+	}
+	return id;
+}
+
+static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, bool polynomial, bool semi, MbaStreamValue *stack, int capacity) {
 	if (state->zero_extend || (target->size != 32 && target->size != 64)) {
 		return NULL;
 	}
@@ -2083,10 +2601,10 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
 		0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL
 	};
-	int depth = 0, nin = 0, ops = 0, steps = 0, budget = 65536;
+	int depth = 0, nin = 0, ops = 0, steps = 0, budget = semi? MBA_SEMI_BUDGET: 65536;
 	RStrs input = r_strs_from (expr);
 	while (!r_strs_empty (input)) {
-		if (++steps > 8192) {
+		if (++steps > (semi? 32768: 8192)) {
 			return NULL;
 		}
 		RStrs token;
@@ -2111,7 +2629,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			int j;
 			for (j = 0; j < nin && inputs[j] != slot; j++) {}
 			if (j == nin) {
-				if (nin == (polynomial? 2: MBA_PACKED_INPUTS)) {
+				if (nin == (polynomial? 2: semi? MBA_SEMI_VARS: MBA_PACKED_INPUTS)) {
 					return NULL;
 				}
 				inputs[nin++] = slot;
@@ -2125,7 +2643,14 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 				v->rows[0] = 1;
 			} else {
 				v->kind = MBA_STREAM_BOOL;
-				v->rows[0] = columns[j];
+				if (semi) {
+					v->arity = nin;
+					for (unsigned r = 0; r < (1U << nin); r++) {
+						v->rows[r] = (r & (1U << j))? state->mask: 0;
+					}
+				} else {
+					v->rows[0] = columns[j];
+				}
 			}
 			continue;
 		}
@@ -2153,6 +2678,12 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 				return NULL;
 			}
 			a->rows[0] &= state->mask;
+			continue;
+		}
+		if (semi) {
+			if (!mba_semi_op (a, b, ch, nin, target->size, state->mask, &budget)) {
+				return NULL;
+			}
 			continue;
 		}
 		if (ch == '&' || ch == '|' || ch == '^') {
@@ -2233,7 +2764,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 				}
 			}
 		}
-	} else if (polynomial) {
+	} else if (polynomial || semi) {
 		coef[0] = stack[0].rows[0];
 	} else {
 		for (unsigned row = 0; row < rows; row++) {
@@ -2264,12 +2795,12 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		if (nin > 1) {
 			mba_accumulate (&alg, &p, (MbaTerm){ 2, alg.mask, coef[MBA_POLY_SIDE] });
 		}
-	} else {
+	} else if (!semi) {
 		for (unsigned i = 1; i < rows; i++) {
 			mba_accumulate (&alg, &p, (MbaTerm){ i, alg.mask, 0 - coef[i] });
 		}
 	}
-	ut16 id = mba_extract (&alg, &p, 0);
+	ut16 id = semi? mba_semi_extract (&alg, &stack[0], nin, target->size): mba_extract (&alg, &p, 0);
 	if (polynomial && !alg.failed) {
 		// Modular coefficients need not be represented as signed magnitudes.
 		// Compare a direct affine result to the factored normal form.
@@ -2304,16 +2835,34 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	return NULL;
 }
 
-static RStrBuf *mba_stream(const MbaState *state, const RRegItem *target, const char *expr, const char *reg) {
-	const bool polynomial = !strpbrk (expr, "&|^");
-	const int capacity = polynomial? 128: 64;
-	MbaStreamValue *stack = R_NEWS (MbaStreamValue, capacity);
-	if (!stack) {
+static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target,
+		const char *expr, const char *reg, bool polynomial, bool semi) {
+	if (target->size != 32 && target->size != 64) {
 		return NULL;
 	}
-	RStrBuf *out = mba_stream_kind (state, target, expr, reg, polynomial, stack, capacity);
+	const int capacity = polynomial || (semi && strlen (expr) >= 1024)? 128: 64;
+	const unsigned rows = polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
+		semi? 1 + ((1U << MBA_SEMI_VARS) - 1) * target->size: 1U << MBA_PACKED_INPUTS;
+	MbaStreamValue *stack = R_NEWS (MbaStreamValue, capacity);
+	ut64 *storage = R_NEWS (ut64, capacity * rows);
+	if (!stack || !storage) {
+		free (stack);
+		free (storage);
+		return NULL;
+	}
+	for (int i = 0; i < capacity; i++) {
+		stack[i].rows = storage + i * rows;
+	}
+	RStrBuf *out = mba_stream_kind (state, target, expr, reg, polynomial, semi, stack, capacity);
+	free (storage);
 	free (stack);
 	return out;
+}
+
+static RStrBuf *mba_stream(const MbaState *state, const RRegItem *target, const char *expr, const char *reg) {
+	const bool polynomial = !strpbrk (expr, "&|^");
+	RStrBuf *out = mba_stream_mode (state, target, expr, reg, polynomial, false);
+	return out || polynomial? out: mba_stream_mode (state, target, expr, reg, false, true);
 }
 
 R_IPI RStrBuf *r_anal_esil_mba_filter(RReg *regs, const char *expr, const char *reg, bool *try_dfg) {
@@ -2337,8 +2886,7 @@ R_IPI RStrBuf *r_anal_esil_mba_filter(RReg *regs, const char *expr, const char *
 	// Long pure expressions can exhaust the graph even with shallow stacks.
 	// Avoid the streaming setup for ordinary mixed instruction windows.
 	const size_t length = strlen (expr);
-	const bool streamed = length >= 256 && strchr (expr, '=') == expr + length - 1
-		&& (length >= 1024 || !strpbrk (expr, "&|^"));
+	const bool streamed = length >= 256 && strchr (expr, '=') == expr + length - 1;
 	if (streamed) {
 		RStrBuf *out = mba_stream (&state, target->item, expr, reg);
 		if (out) {
@@ -2403,5 +2951,39 @@ R_IPI RStrBuf *r_anal_esil_mba_filter(RReg *regs, const char *expr, const char *
 		}
 	}
 	RStrBuf *result = mba_slice (&state, root, reg);
+	if (!streamed && !state.nguards && !state.memory && length >= 64
+			&& strchr (expr, '=') == expr + length - 1) {
+		bool masked = false;
+		for (ut16 i = 1; i < state.nnodes && !masked; i++) {
+			const MbaNode *n = &state.nodes[i];
+			if (n->op != '&' && n->op != '|' && n->op != '^') {
+				continue;
+			}
+			const MbaNode *a = &state.nodes[n->a], *b = &state.nodes[n->b];
+			masked = (a->op == 'n' && (a->literal & state.mask) && (a->literal & state.mask) != state.mask)
+				|| (b->op == 'n' && (b->literal & state.mask) && (b->literal & state.mask) != state.mask);
+		}
+		if (masked) {
+			RStrBuf *out = mba_stream_mode (&state, target->item, expr, reg, false, true);
+			if (out) {
+				// Pure expression trees are compared by token count, not spelling.
+				const char *a = result? r_strbuf_get (result): expr;
+				const char *b = r_strbuf_get (out);
+				unsigned ac = 0, bc = 0;
+				for (; *a; a++) {
+					ac += *a == ',';
+				}
+				for (; *b; b++) {
+					bc += *b == ',';
+				}
+				if (bc < ac) {
+					r_strbuf_free (result);
+					result = out;
+				} else {
+					r_strbuf_free (out);
+				}
+			}
+		}
+	}
 	return result? result: mba_fallback (&state, expr);
 }
