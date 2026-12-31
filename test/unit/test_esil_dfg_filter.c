@@ -337,6 +337,7 @@ static bool test_dfg_mba_guarded(void) {
 		const char *expr;
 		const char *expected;
 	} cases[] = {
+		{ "3,x1,=,5,x18,=,7,x20,=,x1,x18,+,x20,^,x0,=", "0xf,x0,=" },
 		// Both unknown branches agree after the common suffix.
 		{ "x5,?{,x1,x2,^,x1,x2,&,2,*,+,x3,=,}{,x1,x2,+,x3,=,},x6,?{,x3,0,^,x0,=,}{,x3,0,+,x0,=,}", "x1,x2,+,x0,=" },
 		{ "x5,?{,x6,?{,x1,x2,^,x1,x2,&,2,*,+,x3,=,}{,x1,x2,+,x3,=,},}{,x2,x1,+,x3,=,},x3,0,^,x0,=", "x1,x2,+,x0,=" },
@@ -585,6 +586,10 @@ static bool test_dfg_live_stack(void) {
 		const char *expr;
 		const char *expected;
 	} cases[] = {
+		// Colliding register names must remain distinct across writes, aliases and branches.
+		{ "3,rax,=,5,rbp,=,rax,rbp,+,rbp,=,rbp,rax,^,rax,=", "0xb,rax,=" },
+		{ "3,rax,=,5,rbp,=,1,ah,=,7,bpl,=,rax,rbp,+,rax,=,9,rdi,=", "3,rax,=,5,rbp,=,1,ah,=,7,bpl,=,rax,rbp,+,rax,=" },
+		{ "7,rbx,=,2,rsp,=,rcx,?{,rbx,}{,rsp,},rax,=,5,rdi,=", "7,rbx,=,2,rsp,=,rcx,?{,rbx,}{,rsp,},rax,=" },
 		// The raw -1 is not the zero-extended value of the final low copy.
 		{ "1,?{,-1,eax,=,},0,rbx,^=,eax,rax,=", "0xffffffff,rax,=" },
 		{ "rbx,rax,=,0x100000001,eax,=,eax,rcx,^,rcx,^,rax,=", "0x1,rax,=" },
