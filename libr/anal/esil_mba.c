@@ -15,6 +15,7 @@
 
 typedef struct {
 	const RRegItem *item;
+	ut64 overlaps, covers;
 	ut16 value, initial;
 	ut8 word, length;
 	bool written;
@@ -47,6 +48,7 @@ typedef struct {
 typedef struct {
 	const RRegSet *gprs;
 	MbaReg regs[48];
+	ut8 reg_index[128];
 	MbaStep *trace;
 	int nsteps;
 	bool complete, partial; // A parsed path can still omit a live arm.
@@ -77,6 +79,11 @@ typedef struct {
 // Only fixed register profile names are accepted. Do not materialize virtual banks.
 // When observing the low 32 bits, a wide write/read at the same offset represents
 // the same word. Other overlapping writes invalidate the tracked value.
+static bool mba_overlap(const RRegItem *a, const RRegItem *b) {
+	return (ut64)a->offset < (ut64)b->offset + b->size
+		&& (ut64)b->offset < (ut64)a->offset + a->size;
+}
+
 static MbaReg *mba_reg(MbaState *state, RStrs name) {
 	char key[16];
 	const size_t len = r_strs_len (name);
@@ -84,11 +91,18 @@ static MbaReg *mba_reg(MbaState *state, RStrs name) {
 		return NULL;
 	}
 	int i;
-	for (i = 0; i < state->nregs; i++) {
-		MbaReg *r = &state->regs[i];
-		if (len == r->length && *name.a == *r->item->name && !memcmp (name.a, r->item->name, len)) {
+	// The sparse index is per query; exact spelling still decides equality.
+	unsigned hash = (ut8)name.a[0] * 31U + (ut8)name.a[len - 1] * 17U + len;
+	if (len > 2) {
+		hash += (ut8)name.a[1] * 7U + (ut8)name.a[len - 2];
+	}
+	unsigned pos = hash & (R_ARRAY_SIZE (state->reg_index) - 1);
+	while (state->reg_index[pos]) {
+		MbaReg *r = &state->regs[state->reg_index[pos] - 1];
+		if (len == r->length && !memcmp (name.a, r->item->name, len)) {
 			return r;
 		}
+		pos = (pos + 1) & (R_ARRAY_SIZE (state->reg_index) - 1);
 	}
 	if (state->nregs == R_ARRAY_SIZE (state->regs)) {
 		return NULL;
@@ -105,22 +119,34 @@ static MbaReg *mba_reg(MbaState *state, RStrs name) {
 		return NULL;
 	}
 	// Share symbolic low words, but keep the original widths for liveness.
-	int word = state->nregs;
-	if (state->low_alias && state->bits == 32 && ri->type == R_REG_TYPE_GPR
-			&& (ri->size == 32 || ri->size == 64) && ri->offset % 8 == 0) {
-		for (i = 0; i < state->nregs; i++) {
-			const RRegItem *other = state->regs[i].item;
-			if (other->type == R_REG_TYPE_GPR && (other->size == 32 || other->size == 64)
-					&& other->offset == ri->offset) {
-				word = state->regs[i].word;
-				break;
+	const bool share = state->low_alias && state->bits == 32 && ri->type == R_REG_TYPE_GPR
+		&& (ri->size == 32 || ri->size == 64) && ri->offset % 8 == 0;
+	state->reg_index[pos] = state->nregs + 1;
+	MbaReg *slot = &state->regs[state->nregs++];
+	slot->item = ri;
+	slot->word = state->nregs - 1;
+	slot->length = len;
+	const ut64 current = 1ULL << (state->nregs - 1);
+	slot->covers = current;
+	for (i = 0; i < state->nregs - 1; i++) {
+		MbaReg *other = &state->regs[i];
+		if (mba_overlap (ri, other->item)) {
+			const ut64 bit = 1ULL << i;
+			other->overlaps |= current;
+			slot->overlaps |= bit;
+			const RRegItem *oi = other->item;
+			if (share && slot->word == state->nregs - 1 && oi->type == R_REG_TYPE_GPR
+					&& (oi->size == 32 || oi->size == 64) && oi->offset == ri->offset) {
+				slot->word = other->word;
+			}
+			if (ri->offset <= oi->offset && (ut64)ri->offset + ri->size >= (ut64)oi->offset + oi->size) {
+				slot->covers |= bit;
+			}
+			if (oi->offset <= ri->offset && (ut64)oi->offset + oi->size >= (ut64)ri->offset + ri->size) {
+				other->covers |= current;
 			}
 		}
 	}
-	MbaReg *slot = &state->regs[state->nregs++];
-	slot->item = ri;
-	slot->word = word;
-	slot->length = len;
 	return slot;
 }
 
@@ -128,11 +154,6 @@ static bool mba_word(const MbaState *state, const RRegItem *ri) {
 	return ri->type == R_REG_TYPE_GPR && ri->offset % 8 == 0
 		&& (ri->size == state->bits || (state->low_alias
 			&& (ri->size == 8 || ri->size == 16 || ri->size == 32 || ri->size == 64)));
-}
-
-static bool mba_overlap(const RRegItem *a, const RRegItem *b) {
-	return (ut64)a->offset < (ut64)b->offset + b->size
-		&& (ut64)b->offset < (ut64)a->offset + a->size;
 }
 
 // Zero is opaque, not a constant. Unsupported values may be discarded only if
@@ -176,10 +197,9 @@ static ut16 mba_read(MbaState *state, MbaReg *reg) {
 		return reg->value;
 	}
 	bool modified = reg->written;
-	int i;
-	for (i = 0; i < state->nregs; i++) {
-		const MbaReg *other = &state->regs[i];
-		if (other != reg && other->written && mba_overlap (other->item, reg->item)) {
+	for (ut64 overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
+		const MbaReg *other = &state->regs[r_bits_ctz64 (overlapping)];
+		if (other->written) {
 			// Only a containing definition at the same little-endian offset
 			// can supply the complete narrow value after a write.
 			if (state->low_alias && other->value && other->item->offset == reg->item->offset
@@ -196,10 +216,11 @@ static ut16 mba_read(MbaState *state, MbaReg *reg) {
 	// Tie low reads to a known full-width input (e.g. eax ^ rax).
 	MbaReg *input = reg;
 	if (state->low_alias && reg->item->size < state->bits) {
-		for (i = 0; i < state->nregs; i++) {
-			const RRegItem *ri = state->regs[i].item;
+		for (ut64 overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
+			MbaReg *other = &state->regs[r_bits_ctz64 (overlapping)];
+			const RRegItem *ri = other->item;
 			if (ri->type == R_REG_TYPE_GPR && ri->offset == reg->item->offset && ri->size == state->bits) {
-				input = &state->regs[i];
+				input = other;
 				break;
 			}
 		}
@@ -212,12 +233,8 @@ static ut16 mba_read(MbaState *state, MbaReg *reg) {
 }
 
 static void mba_write(MbaState *state, MbaReg *reg, ut16 value, bool materialized) {
-	int i;
-	for (i = 0; i < state->nregs; i++) {
-		MbaReg *other = &state->regs[i];
-		if (other != reg && mba_overlap (other->item, reg->item)) {
-			other->value = 0;
-		}
+	for (ut64 overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
+		state->regs[r_bits_ctz64 (overlapping)].value = 0;
 	}
 	reg->written = true;
 	if (!mba_word (state, reg->item)) {
@@ -1082,11 +1099,15 @@ static ut16 mba_guarded_congruence(const MbaState *state, int ops) {
 	return 0;
 }
 
-static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join) {
+static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *demand) {
 	MbaForm forms[MBA_NODES];
 	forms[0] = (MbaForm){0};
-	ut64 need[MBA_NODES] = {0};
-	mba_demand (state, need, root);
+	ut64 local_need[MBA_NODES];
+	if (!demand) {
+		memset (local_need, 0, sizeof (local_need));
+		mba_demand (state, local_need, root);
+	}
+	const ut64 *need = demand? demand: local_need;
 	bool unrestricted = false;
 	int i, used = 0;
 	for (i = 1; i <= root; i++) {
@@ -1234,7 +1255,7 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		id = mba_packed (&alg, state, live, root, inputs);
 	}
 	if (!id && !alg.failed) {
-		id = mba_sparse (&alg, state, live, root, join);
+		id = mba_sparse (&alg, state, live, root, join, NULL);
 	}
 	if (!id || alg.failed) {
 		return NULL;
@@ -1413,7 +1434,7 @@ static bool mba_guard(MbaState *state, MbaOperand guard, ut64 *value) {
 	const int budget = state->budget - id;
 	MbaAlgebra alg = { .terms = terms, .mask = state->mask, .nnodes = 1, .budget = budget };
 	alg.nodes[0].cost = UT8_MAX;
-	const ut16 best = mba_sparse (&alg, state, live, id, false);
+	const ut16 best = mba_sparse (&alg, state, live, id, false, need);
 	state->budget -= id + budget - R_MAX (0, alg.budget);
 	if (best && !alg.failed && alg.nodes[best].op == 'n') {
 		*value = alg.nodes[best].literal;
@@ -1582,10 +1603,12 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 		const bool wide_mul = ch == 'L' && r_strs_equals_str (token, "L*");
 		const bool right = (ch == '>' && r_strs_equals_str (token, ">>")) || (ch == 'L' && r_strs_equals_str (token, "LSR"));
 		// A low-word projection cannot account for bits shifted down from the high word.
+		const bool arithmetic = ch == '&' || ch == '|' || ch == '^' || ch == '+' || ch == '-' || ch == '*';
 		const bool supported = wide_mul || (right && state->bits == 64)
-			|| (len == 1 && strchr ("&|^+-*", ch)) || r_strs_equals_str (token, "<<");
-		bool compound = len == 2 && token.a[1] == '=' && strchr ("&|^+-*", ch);
-		if (supported || compound || r_strs_equals_str (token, "=") || r_strs_equals_str (token, ":=")) {
+			|| (len == 1 && arithmetic) || (ch == '<' && len == 2 && token.a[1] == '<');
+		const bool compound = arithmetic && len == 2 && token.a[1] == '=';
+		if (supported || compound || (ch == '=' && len == 1)
+				|| (ch == ':' && len == 2 && token.a[1] == '=')) {
 			if (depth < 2) {
 				return 0;
 			}
@@ -1641,7 +1664,7 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 			stack[depth++] = (MbaOperand){0};
 			continue;
 		}
-		if (r_strs_equals_str (token, "!")) {
+		if (ch == '!' && len == 1) {
 			if (!depth) {
 				return 0;
 			}
@@ -1656,7 +1679,7 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 			}
 			continue;
 		}
-		if (r_strs_equals_str (token, "==")) {
+		if (ch == '=' && len == 2 && token.a[1] == '=') {
 			if (depth < 2) {
 				return 0;
 			}
@@ -1712,7 +1735,7 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 			stack[depth - 1] = (MbaOperand){0};
 			continue;
 		}
-		if (r_strs_equals_str (token, "NUM")) {
+		if (ch == 'N' && r_strs_equals_str (token, "NUM")) {
 			if (!depth) {
 				return 0;
 			}
@@ -1724,7 +1747,7 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 			top->alternatives = 0;
 			continue;
 		}
-		if (r_strs_equals_str (token, "SWAP") || r_strs_equals_str (token, "ROT")) {
+		if ((ch == 'S' && r_strs_equals_str (token, "SWAP")) || (ch == 'R' && r_strs_equals_str (token, "ROT"))) {
 			state->stack_order = true;
 			int n = *token.a == 'S'? 2: 3;
 			step->effect = n == 2? MBA_SWAP: MBA_ROT;
@@ -1739,7 +1762,7 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 			stack[depth - 1] = first;
 			continue;
 		}
-		if (r_strs_equals_str (token, "POP")) {
+		if (ch == 'P' && r_strs_equals_str (token, "POP")) {
 			if (!depth) {
 				return 0;
 			}
@@ -1747,7 +1770,7 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 			depth--;
 			continue;
 		}
-		if (r_strs_equals_str (token, "DUP")) {
+		if (ch == 'D' && r_strs_equals_str (token, "DUP")) {
 			if (!depth || depth == R_ARRAY_SIZE (stack)) {
 				return 0;
 			}
@@ -1767,18 +1790,21 @@ static ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, unsigned
 
 // A partial overwrite contributes to a wider read without killing the old value.
 static bool mba_needed(const MbaState *state, ut64 *live, const MbaStep *step) {
-	const RRegItem *dst = state->regs[step->dst].item;
+	const MbaReg *reg = &state->regs[step->dst];
+	const RRegItem *dst = reg->item;
+	ut64 regs = *live & (reg->overlaps | (1ULL << step->dst));
+	if (!step->preserved) {
+		*live &= ~reg->covers;
+		return regs != 0;
+	}
 	bool needed = false;
-	ut64 regs = *live;
 	while (regs) {
 		const int j = r_bits_ctz64 (regs);
 		const RRegItem *src = state->regs[j].item;
 		regs &= regs - 1;
-		if (mba_overlap (src, dst) && (ut64)src->offset + src->size > (ut64)dst->offset + step->preserved) {
+		if ((ut64)src->offset + src->size > (ut64)dst->offset + step->preserved) {
 			needed = true;
-			if (dst->offset <= src->offset && (ut64)dst->offset + dst->size >= (ut64)src->offset + src->size) {
-				*live &= ~(1ULL << j);
-			}
+			*live &= ~(reg->covers & (1ULL << j));
 		}
 	}
 	return needed;
