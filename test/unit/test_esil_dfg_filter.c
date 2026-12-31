@@ -904,6 +904,50 @@ static bool test_dfg_mba_machine_cone(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_long_projection(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	RStrBuf *expr = r_strbuf_new (NULL);
+	for (int i = 0; i < 200; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	const char *suffix = "x1,x0,=,x0,x0,^,x0,=";
+	r_strbuf_append (expr, suffix);
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "project long dead register stores");
+	r_strbuf_set (expr, "");
+	for (int i = 0; i < 200; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	suffix = "0x1234,x1,=[8],0xab,2,x1,+,=[1],x1,[8],x0,=";
+	r_strbuf_append (expr, suffix);
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "preserve overlapping memory writes");
+	r_strbuf_set (expr, "");
+	for (int i = 0; i < 200; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	r_strbuf_append (expr, "x1,[8],x0,=,0x9,x1,=[8]");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,[8],x0,="), "retain load and discard later store");
+	r_strbuf_set (expr, "");
+	for (int i = 0; i < 200; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	r_strbuf_append (expr, "x1,?{,2,x0,=,}{,3,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "do not project unbounded branch");
+	r_strbuf_set (expr, "");
+	for (int i = 0; i < 1363; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	r_strbuf_append (expr, "x1,x0,=,x0,x0,^,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "preserve traces beyond projection cap");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 int main(int argc, char **argv) {
 	mu_run_test (test_filter_regs);
 	mu_run_test (test_lemon_const_folder);
@@ -915,6 +959,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_stream);
 	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_machine_cone);
+	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
 	mu_run_test (test_dfg_mba_memory);
