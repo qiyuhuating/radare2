@@ -1262,6 +1262,84 @@ static bool test_dfg_mba_hybrid_stream(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_lazy_masked(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Cancel a long sum of masked bit-local words in a different order.
+	// The larger case exceeds the sparse-table budget and must retain
+	// the exact dense fallback. Both reach the same one-op result.
+	static const unsigned counts[] = {64, 280};
+	RStrBuf *expr = r_strbuf_new (NULL);
+	unsigned t, i, j;
+	for (t = 0; t < R_ARRAY_SIZE (counts); t++) {
+		r_strbuf_set (expr, "x1,x2,^");
+		for (i = 0; i < counts[t]; i++) {
+			const ut64 a = (i + 1) * 0x9e3779b97f4a7c15ULL;
+			const ut64 b = (i + 3) * 0xd1b54a32d192ed03ULL;
+			r_strbuf_appendf (expr, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,%u,*,+", a, b, i + 1);
+		}
+		for (j = counts[t]; j-- > 0;) {
+			const ut64 a = (j + 1) * 0x9e3779b97f4a7c15ULL;
+			const ut64 b = (j + 3) * 0xd1b54a32d192ed03ULL;
+			r_strbuf_appendf (expr, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,0x%"PFMT64x",*,+",
+				a, b, (ut64)(0 - (ut64)(j + 1)));
+		}
+		r_strbuf_append (expr, ",x0,=");
+		mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+			"exact sparse cancellation and bounded dense fallback");
+	}
+	r_strbuf_set (expr, "x1,x2,^");
+	for (i = 0; i < 40; i++) {
+		r_strbuf_append (expr, ",x3,0x123456789abcdef0,^,+,x3,0x123456789abcdef0,^,-1,^,+,1,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"complemented table weights cancel modulo the complete word");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_lane_collision(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	// x0 and x1 share a hashed lane but not bytes. x3 straddles
+	// the boundary and really overlaps x1, despite their different bases.
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr x0 .64 0 0\ngpr x1 .64 512 0\ngpr x2 .64 8 0\ngpr x3 .64 508 0\n"),
+		"custom collision profile");
+	static const char *cases[] = {
+		"1,x1,=,x0,x1,+,x0,=",
+		"0x1122334455667788,x3,=,x1,x0,=",
+	};
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	unsigned i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, cases[i], "x0", false, false);
+		mu_assert_true (filtered, "filtered collision case");
+		r_reg_setv (anal->reg, "x0", 0x1122);
+		r_reg_setv (anal->reg, "x1", 0x123456789abcdef0ULL);
+		mu_assert_true (r_esil_parse (esil, cases[i]), "original collision case");
+		const ut64 expected = r_reg_getv (anal->reg, "x0");
+		r_reg_setv (anal->reg, "x0", 0x1122);
+		r_reg_setv (anal->reg, "x1", 0x123456789abcdef0ULL);
+		mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), "optimized collision case");
+		mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, "hash collisions do not imply aliasing");
+		r_strbuf_free (filtered);
+	}
+	r_esil_free (esil);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1349,6 +1427,8 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_carry_proof);
 	mu_run_test (test_dfg_mba_signature_partition);
 	mu_run_test (test_dfg_mba_hybrid_stream);
+	mu_run_test (test_dfg_mba_lazy_masked);
+	mu_run_test (test_dfg_mba_lane_collision);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);

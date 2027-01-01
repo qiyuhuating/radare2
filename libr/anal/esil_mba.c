@@ -60,6 +60,7 @@ typedef struct {
 	MbaNode nodes[MBA_NODES];
 	MbaReg regs[MBA_REGS];
 	ut32 keys[MBA_REGS];
+	ut64 lane_regs[64]; // initialized lazily under occupied
 	const RRegSet *gprs;
 	ut64 occupied;
 	ut8 reg_index[1 << MBA_REG_BITS];
@@ -111,11 +112,13 @@ static MbaReg *mba_add_reg(MbaState *state, RStrs name, size_t len, unsigned pos
 	if (state->nregs == R_ARRAY_SIZE (state->regs) || !islower ((ut8)*name.a)) {
 		return NULL;
 	}
-	RStrs ident = r_strs_take_ident (&name);
-	if (!r_strs_empty (name)) {
-		return NULL;
+	for (i = 0; i < len; i++) {
+		const ut8 c = name.a[i];
+		if (!isalnum (c) && c != '_') {
+			return NULL;
+		}
 	}
-	memcpy (key, ident.a, len);
+	memcpy (key, name.a, len);
 	key[len] = 0;
 	const RRegItem *ri = ht_pp_find (state->gprs->ht_regs, key, NULL);
 	if (!ri || ri->arena != R_REG_TYPE_GPR || ri->ro || ri->is_float
@@ -141,15 +144,23 @@ static MbaReg *mba_add_reg(MbaState *state, RStrs name, size_t len, unsigned pos
 	}
 	// A register touches at most two 64-bit lanes. Hash collisions
 	// only trigger the exact overlap check below.
-	const unsigned lane = (unsigned)ri->offset >> 6;
-	const unsigned last = ((unsigned)ri->offset + ri->size - 1) >> 6;
-	const ut64 lanes = (1ULL << (lane & 63)) | (1ULL << (last & 63));
-	const bool disjoint = !(state->occupied & lanes);
-	state->occupied |= lanes;
-	if (disjoint) {
-		return slot;
+	const unsigned lane = ((unsigned)ri->offset >> 6) & 63;
+	const unsigned last = (((unsigned)ri->offset + ri->size - 1) >> 6) & 63;
+	const ut64 first_bit = 1ULL << lane, last_bit = 1ULL << last;
+	// Only registrations in the same hashed lane can overlap. The
+	// occupancy bit makes each lane set lazily initialized, without
+	// clearing the array for every query.
+	ut64 candidates = state->occupied & first_bit? state->lane_regs[lane]: 0;
+	if (last != lane) {
+		const ut64 other = state->occupied & last_bit? state->lane_regs[last]: 0;
+		candidates |= other;
+		state->lane_regs[last] = other | current;
 	}
-	for (i = 0; i < state->nregs - 1; i++) {
+	state->lane_regs[lane] = (state->occupied & first_bit? state->lane_regs[lane]: 0) | current;
+	state->occupied |= first_bit | last_bit;
+	while (candidates) {
+		i = r_bits_ctz64 (candidates);
+		candidates &= candidates - 1;
 		MbaReg *other = &state->regs[i];
 		if (other->item->offset >= 0 && mba_overlap (ri, other->item)) {
 			const ut64 bit = 1ULL << i;
@@ -3973,6 +3984,26 @@ static inline bool mba_parse_number(RStrs token, ut64 *value) {
 	return true;
 }
 
+// Most ESIL tokens are one to three bytes. Bypass the delimiter loop
+// for them and use the library's vector scan for long names/literals.
+static inline const char *mba_token_end(const char *start, const char *end) {
+	const size_t left = end - start;
+	if (*start == ',') {
+		return start;
+	}
+	if (left > 1 && start[1] == ',') {
+		return start + 1;
+	}
+	if (left > 2 && start[2] == ',') {
+		return start + 2;
+	}
+	if (left > 3 && start[3] == ',') {
+		return start + 3;
+	}
+	const char *comma = strchr (start, ',');
+	return comma? comma: end;
+}
+
 // A skipped arm changes nesting but not the operand stack. Each unknown
 // branch site has one bit of the bounded replay mask.
 static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, const char *end, unsigned choices, MbaMode mode) {
@@ -3997,9 +4028,7 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 			}
 		}
 		const char *start = p;
-		while (*p && *p != ',') {
-			p++;
-		}
+		p = mba_token_end (start, end);
 		if (p == start || p - start >= ST32_MAX) {
 			return 0;
 		}
@@ -4625,7 +4654,7 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 // bitwise operations are admitted only on bit-local Boolean values.
 #define MBA_POLY_SIDE 16
 typedef enum {
-	MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY, MBA_STREAM_MASKED, MBA_STREAM_DAG, MBA_STREAM_WORDPOLY, MBA_STREAM_HYBRID
+	MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY, MBA_STREAM_MASKED, MBA_STREAM_DAG, MBA_STREAM_WORDPOLY, MBA_STREAM_HYBRID, MBA_STREAM_LAZY
 } MbaStreamKind;
 typedef struct {
 	ut64 *rows;
@@ -5365,52 +5394,374 @@ static ut64 mba_semi_delta(const MbaStreamValue *v, const ut64 *data, unsigned r
 	return data[1 + (row - 1) * width + bit];
 }
 
-static bool mba_semi_op(MbaStreamValue *a, const MbaStreamValue *b, char op,
+// Materialize each operand's complete normalized columns once. Keep
+// kind/arity dispatch outside arithmetic's hot contiguous row loops.
+static void mba_semi_materialize(MbaStreamValue *v, unsigned nin, unsigned width) {
+	const unsigned rows = 1U << nin;
+	if (v->kind == MBA_STREAM_LINEAR) {
+		const unsigned old = 1U << v->arity;
+		unsigned r;
+		for (r = rows; r-- > old;) {
+			ut64 *dst = &v->rows[1 + (r - 1) * width];
+			const unsigned source = r & (old - 1);
+			if (source) {
+				memcpy (dst, &v->rows[1 + (source - 1) * width], width * sizeof (ut64));
+			} else {
+				memset (dst, 0, width * sizeof (ut64));
+			}
+		}
+	} else if (v->kind == MBA_STREAM_BOOL) {
+		const unsigned old = 1U << v->arity;
+		ut64 saved[1 << MBA_SEMI_VARS];
+		memcpy (saved, v->rows, old * sizeof (ut64));
+		const ut64 base = saved[0];
+		unsigned r;
+		for (r = 1; r < rows; r++) {
+			const ut64 u = saved[r & (old - 1)];
+			ut64 *dst = &v->rows[1 + (r - 1) * width];
+			if (u == base) {
+				memset (dst, 0, width * sizeof (ut64));
+				continue;
+			}
+			unsigned bit;
+			for (bit = 0; bit < width; bit++) {
+				dst[bit] = ((u >> bit) & 1) - ((base >> bit) & 1);
+			}
+		}
+	} else {
+		memset (v->rows + 1, 0, (rows - 1) * width * sizeof (ut64));
+	}
+	v->kind = MBA_STREAM_LINEAR;
+	v->arity = nin;
+}
+
+// The stack slots are disjoint. Once both tables have the current
+// arity there is no repeated-row indexing, and the contiguous loop
+// can be vectorized. Only expansion requires descending row order.
+static inline void mba_semi_bitwise(MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin) {
+	const unsigned rows = 1U << nin;
+	const bool ac = a->kind == MBA_STREAM_CONST, bc = b->kind == MBA_STREAM_CONST;
+	const unsigned am = ac? 0: (1U << a->arity) - 1;
+	const unsigned bm = bc? 0: (1U << b->arity) - 1;
+	const ut64 x = a->rows[0], y = b->rows[0];
+	ut64 *restrict dst = a->rows;
+	const ut64 *restrict src = b->rows;
+	unsigned r;
+	if (am == rows - 1 && bm == rows - 1) {
+		switch (op) {
+		case '&':
+			for (r = 0; r < rows; r++) { dst[r] &= src[r]; }
+			break;
+		case '|':
+			for (r = 0; r < rows; r++) { dst[r] |= src[r]; }
+			break;
+		default:
+			for (r = 0; r < rows; r++) { dst[r] ^= src[r]; }
+			break;
+		}
+	} else if (bc && am == rows - 1) {
+		switch (op) {
+		case '&':
+			for (r = 0; r < rows; r++) { dst[r] &= y; }
+			break;
+		case '|':
+			for (r = 0; r < rows; r++) { dst[r] |= y; }
+			break;
+		default:
+			for (r = 0; r < rows; r++) { dst[r] ^= y; }
+			break;
+		}
+	} else if (ac && bm == rows - 1) {
+		switch (op) {
+		case '&':
+			for (r = 0; r < rows; r++) { dst[r] = x & src[r]; }
+			break;
+		case '|':
+			for (r = 0; r < rows; r++) { dst[r] = x | src[r]; }
+			break;
+		default:
+			for (r = 0; r < rows; r++) { dst[r] = x ^ src[r]; }
+			break;
+		}
+	} else {
+		switch (op) {
+		case '&':
+			for (r = rows; r-- > 0;) { dst[r] = dst[r & am] & src[r & bm]; }
+			break;
+		case '|':
+			for (r = rows; r-- > 0;) { dst[r] = dst[r & am] | src[r & bm]; }
+			break;
+		default:
+			for (r = rows; r-- > 0;) { dst[r] = dst[r & am] ^ src[r & bm]; }
+			break;
+		}
+	}
+	a->kind = MBA_STREAM_BOOL;
+	a->arity = nin;
+}
+
+static bool mba_semi_op(MbaStreamValue *a, MbaStreamValue *b, char op,
 		unsigned nin, unsigned width, ut64 mask, int *budget) {
 	const unsigned rows = 1U << nin;
 	const ut64 x = a->rows[0], y = b->rows[0];
+	const bool ac = a->kind == MBA_STREAM_CONST, bc = b->kind == MBA_STREAM_CONST;
 	if (op == '&' || op == '|' || op == '^') {
 		if ((*budget -= rows) < 0 || a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR) {
 			return false;
 		}
-		// Descending rows preserve the old truth table when it repeats
-		// across a newly discovered input dimension.
-		unsigned r;
-		for (r = rows; r-- > 0;) {
-			const ut64 u = a->kind == MBA_STREAM_CONST? x: a->rows[r & ((1U << a->arity) - 1)];
-			const ut64 v = b->kind == MBA_STREAM_CONST? y: b->rows[r & ((1U << b->arity) - 1)];
-			mba_eval (op, u, v, &a->rows[r]);
-		}
-		a->kind = MBA_STREAM_BOOL;
-		a->arity = nin;
+		mba_semi_bitwise (a, b, op, nin);
 		return true;
 	}
-	if (op == '*' && a->kind != MBA_STREAM_CONST && b->kind != MBA_STREAM_CONST) {
+	if (op == '*' && !ac && !bc) {
 		return false;
 	}
-	if ((*budget -= (rows - 1) * width) < 0) {
+	const unsigned count = (rows - 1) * width;
+	if ((*budget -= count) < 0) {
 		return false;
 	}
-	ut64 saved[1 << MBA_SEMI_VARS];
-	const ut64 *old = a->rows;
-	if (a->kind == MBA_STREAM_BOOL) {
-		memcpy (saved, a->rows, (1U << a->arity) * sizeof (ut64));
-		old = saved;
-	}
-	unsigned r;
-	for (r = rows; --r > 0;) {
-		unsigned bit;
-		for (bit = 0; bit < width; bit++) {
-			const ut64 u = mba_semi_delta (a, old, r, bit, width);
-			const ut64 v = mba_semi_delta (b, b->rows, r, bit, width);
-			a->rows[1 + (r - 1) * width + bit] = op == '*'?
-				(a->kind == MBA_STREAM_CONST? x * v: y * u): v + (op == '-'? 0 - u: u);
+	unsigned i;
+	if (op == '*') {
+		MbaStreamValue *v = ac? b: a;
+		const ut64 k = ac? x: y;
+		mba_semi_materialize (v, nin, width);
+		if (k == 1) {
+			if (ac) {
+				memcpy (a->rows + 1, v->rows + 1, count * sizeof (ut64));
+			}
+		} else {
+			for (i = 1; i <= count; i++) {
+				a->rows[i] = k * v->rows[i];
+			}
 		}
+		a->rows[0] = (x * y) & mask;
+	} else if (ac) {
+		mba_semi_materialize (b, nin, width);
+		memcpy (a->rows + 1, b->rows + 1, count * sizeof (ut64));
+		a->rows[0] = (y + (op == '-'? 0 - x: x)) & mask;
+	} else {
+		mba_semi_materialize (a, nin, width);
+		if (bc) {
+			if (op == '-') {
+				for (i = 1; i <= count; i++) {
+					a->rows[i] = 0 - a->rows[i];
+				}
+			}
+		} else {
+			mba_semi_materialize (b, nin, width);
+			if (op == '-') {
+				for (i = 1; i <= count; i++) {
+					a->rows[i] = b->rows[i] - a->rows[i];
+				}
+			} else {
+				for (i = 1; i <= count; i++) {
+					a->rows[i] += b->rows[i];
+				}
+			}
+		}
+		a->rows[0] = (y + (op == '-'? 0 - x: x)) & mask;
 	}
-	mba_eval (op, x, y, &a->rows[0]);
-	a->rows[0] &= mask;
 	a->kind = MBA_STREAM_LINEAR;
 	a->arity = nin;
+	return true;
+}
+
+// A semi-linear form is also an exact sum of scaled bit-local words.
+// Intern complete word-valued Boolean tables and combine their modular
+// weights; materialize the per-bit normalized columns only at extraction.
+// This replaces (rows * width) work per arithmetic token by sparse merging.
+#define MBA_LAZY_ROWS (1U << MBA_SEMI_VARS)
+#define MBA_LAZY_TABLES 512
+#define MBA_LAZY_TERMS 256
+
+typedef struct {
+	ut64 tables[MBA_LAZY_TABLES][MBA_LAZY_ROWS];
+	ut16 heads[MBA_LAZY_TABLES], next[MBA_LAZY_TABLES];
+	unsigned count;
+} MbaLazyContext;
+
+static ut16 mba_lazy_intern(MbaLazyContext *ctx, const ut64 *table) {
+	ut64 h = 0xcbf29ce484222325ULL;
+	unsigned r;
+	for (r = 0; r < MBA_LAZY_ROWS; r++) {
+		h = (h ^ table[r]) * 0x100000001b3ULL;
+		h ^= h >> 32;
+	}
+	const unsigned slot = h & (MBA_LAZY_TABLES - 1);
+	ut16 id;
+	for (id = ctx->heads[slot]; id; id = ctx->next[id - 1]) {
+		if (!memcmp (ctx->tables[id - 1], table, sizeof (ctx->tables[0]))) {
+			return id;
+		}
+	}
+	if (ctx->count == MBA_LAZY_TABLES) {
+		return 0;
+	}
+	id = ++ctx->count;
+	memcpy (ctx->tables[id - 1], table, sizeof (ctx->tables[0]));
+	ctx->next[id - 1] = ctx->heads[slot];
+	ctx->heads[slot] = id;
+	return id;
+}
+
+static bool mba_lazy_form(MbaLazyContext *ctx, MbaStreamValue *v, ut64 mask) {
+	if (v->kind != MBA_STREAM_BOOL) {
+		return true;
+	}
+	const ut64 first = v->rows[0];
+	const bool flip = first > (mask >> 1);
+	ut64 table[MBA_LAZY_ROWS];
+	bool constant = true;
+	unsigned r;
+	for (r = 0; r < MBA_LAZY_ROWS; r++) {
+		const ut64 x = v->rows[r & ((1U << v->arity) - 1)];
+		constant &= x == first;
+		table[r] = flip? x ^ mask: x;
+	}
+	if (constant) {
+		v->kind = MBA_STREAM_CONST;
+		v->rows[0] = first;
+		return true;
+	}
+	const ut16 id = mba_lazy_intern (ctx, table);
+	if (!id) {
+		return false;
+	}
+	// ~B == -1-B for the entire observed word, including carries.
+	v->rows[0] = flip? mask: 0;
+	v->rows[1] = id;
+	v->rows[2] = flip? mask: 1;
+	v->arity = 1; // number of sorted table/weight pairs
+	v->kind = MBA_STREAM_LINEAR;
+	return true;
+}
+
+static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin, ut64 mask, int *budget) {
+	if (op == '&' || op == '|' || op == '^') {
+		if (a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR || (*budget -= 1U << nin) < 0) {
+			return false;
+		}
+		mba_semi_bitwise (a, b, op, nin);
+		return true;
+	}
+
+	if (!mba_lazy_form (ctx, a, mask) || !mba_lazy_form (ctx, b, mask)) {
+		return false;
+	}
+	const unsigned na = a->kind == MBA_STREAM_CONST? 0: a->arity;
+	const unsigned nb = b->kind == MBA_STREAM_CONST? 0: b->arity;
+	const ut64 x = a->rows[0], y = b->rows[0];
+	if ((*budget -= na + nb + 1) < 0) {
+		return false;
+	}
+	if (op == '*') {
+		if (na && nb) {
+			return false;
+		}
+		const MbaStreamValue *v = na? a: b;
+		const unsigned count = na? na: nb;
+		const ut64 k = na? y: x;
+		if (!k) {
+			a->kind = MBA_STREAM_CONST;
+			a->rows[0] = 0;
+			a->arity = 0;
+			return true;
+		}
+		if (k == 1) {
+			if (v != a) {
+				memcpy (a->rows, v->rows, (1 + 2 * count) * sizeof (ut64));
+			}
+			a->arity = count;
+			a->kind = count? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+			return true;
+		}
+		unsigned i, used = 0;
+		for (i = 0; i < count; i++) {
+			const ut64 c = (k * v->rows[2 + 2 * i]) & mask;
+			if (c) {
+				a->rows[1 + 2 * used] = v->rows[1 + 2 * i];
+				a->rows[2 + 2 * used++] = c;
+			}
+		}
+		a->rows[0] = (x * y) & mask;
+		a->arity = used;
+		a->kind = used? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+		return true;
+	}
+	// A long sum most often adds just one weighted table. Updating the
+	// sorted sparse form in place avoids copying its entire prefix.
+	if (!na) {
+		memcpy (a->rows + 1, b->rows + 1, 2 * nb * sizeof (ut64));
+		a->rows[0] = (y + (op == '-'? 0 - x: x)) & mask;
+		a->arity = nb;
+		a->kind = nb? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+		return true;
+	}
+	if (op == '+' && nb <= 1) {
+		unsigned used = na;
+		if (nb) {
+			const ut64 id = b->rows[1];
+			unsigned lo = 0, hi = na;
+			while (lo < hi) {
+				const unsigned mid = lo + (hi - lo) / 2;
+				if (a->rows[1 + 2 * mid] < id) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+			if (lo < na && a->rows[1 + 2 * lo] == id) {
+				const ut64 c = (a->rows[2 + 2 * lo] + b->rows[2]) & mask;
+				if (c) {
+					a->rows[2 + 2 * lo] = c;
+				} else {
+					used--;
+					memmove (a->rows + 1 + 2 * lo, a->rows + 3 + 2 * lo,
+						2 * (na - lo - 1) * sizeof (ut64));
+				}
+			} else {
+				if (na == MBA_LAZY_TERMS) {
+					return false;
+				}
+				memmove (a->rows + 3 + 2 * lo, a->rows + 1 + 2 * lo,
+					2 * (na - lo) * sizeof (ut64));
+				a->rows[1 + 2 * lo] = id;
+				a->rows[2 + 2 * lo] = b->rows[2];
+				used++;
+			}
+		}
+		a->rows[0] = (x + y) & mask;
+		a->arity = used;
+		a->kind = used? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+		return true;
+	}
+	// Merge sorted table identities. Arithmetic is b +/- a in ESIL.
+	ut64 tmp[2 * MBA_LAZY_TERMS];
+	unsigned i = 0, j = 0, used = 0;
+	while (i < na || j < nb) {
+		const ut64 ai = i < na? a->rows[1 + 2 * i]: UT64_MAX;
+		const ut64 bj = j < nb? b->rows[1 + 2 * j]: UT64_MAX;
+		const ut64 id = R_MIN (ai, bj);
+		ut64 c = 0;
+		if (ai == id) {
+			c = a->rows[2 + 2 * i++];
+			c = op == '-'? 0 - c: c;
+		}
+		if (bj == id) {
+			c += b->rows[2 + 2 * j++];
+		}
+		c &= mask;
+		if (c) {
+			if (used == MBA_LAZY_TERMS) {
+				return false;
+			}
+			tmp[2 * used] = id;
+			tmp[2 * used++ + 1] = c;
+		}
+	}
+	memcpy (a->rows + 1, tmp, 2 * used * sizeof (ut64));
+	a->rows[0] = (y + (op == '-'? 0 - x: x)) & mask;
+	a->arity = used;
+	a->kind = used? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
 	return true;
 }
 
@@ -5937,6 +6288,39 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 	return id;
 }
 
+static MBA_NOINLINE ut16 mba_lazy_extract(MbaAlgebra *alg, const MbaStreamValue *v,
+		unsigned nin, unsigned width, const MbaLazyContext *ctx) {
+	if (v->kind != MBA_STREAM_LINEAR) {
+		MbaStreamValue value = *v;
+		value.arity = nin;
+		return mba_semi_extract (alg, &value, nin, width);
+	}
+	ut64 dense[1 + (MBA_LAZY_ROWS - 1) * 64] = {v->rows[0]};
+	const unsigned rows = 1U << nin;
+	unsigned i;
+	for (i = 0; i < v->arity; i++) {
+		const ut64 *table = ctx->tables[v->rows[1 + 2 * i] - 1];
+		const ut64 c = v->rows[2 + 2 * i], base = table[0];
+		dense[0] += c * base;
+		unsigned r;
+		for (r = 1; r < rows; r++) {
+			ut64 pos = table[r] & ~base, neg = base & ~table[r];
+			ut64 *dst = &dense[1 + (r - 1) * width];
+			while (pos) {
+				dst[r_bits_ctz64 (pos)] += c;
+				pos &= pos - 1;
+			}
+			while (neg) {
+				dst[r_bits_ctz64 (neg)] -= c;
+				neg &= neg - 1;
+			}
+		}
+	}
+	dense[0] &= alg->mask;
+	MbaStreamValue value = { .rows = dense, .kind = MBA_STREAM_LINEAR, .arity = nin };
+	return mba_semi_extract (alg, &value, nin, width);
+}
+
 // Evaluate a semantic dependency cone, not the original instruction's
 // temporary registers or a flattened tree. Reverse arithmetic weights
 // reach only constants and bit-local words; work in the modular word ring.
@@ -6094,7 +6478,29 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 	return mba_semi_extract (alg, &value, nin, width);
 }
 
-static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, MbaStreamKind mode, MbaStreamValue *stack, int capacity, MbaStreamKind *retry) {
+// Repeated constants and register spellings dominate large symbolic
+// streams. A tiny local cache remembers exact immutable token spans.
+typedef struct {
+	const char *text;
+	size_t length;
+	ut64 value;
+} MbaLexeme;
+
+static inline MbaLexeme *mba_lexeme(MbaLexeme *cache, RStrs token, size_t length) {
+	const unsigned h = (ut8)token.a[0] * 31U + (ut8)token.a[length - 1] * 7U
+		+ (ut8)token.a[length / 2] + length * 13U;
+	return &cache[h & 63];
+}
+
+static inline bool mba_lexeme_matches(const MbaLexeme *entry, RStrs token, size_t length) {
+	return entry->length == length && !memcmp (entry->text, token.a, length);
+}
+
+static inline bool mba_stream_operator(char c) {
+	return c == '+' || c == '-' || c == '*' || c == '&' || c == '|' || c == '^';
+}
+
+static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, MbaStreamKind mode, MbaStreamValue *stack, int capacity, MbaStreamKind *retry, MbaLazyContext *lazy_ctx) {
 	if (state->zero_extend || (target->size != 32 && target->size != 64)) {
 		return NULL;
 	}
@@ -6108,12 +6514,21 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	MbaAlgebra alg;
 	mba_alg_init (&alg, terms, state->mask, MBA_PRODUCTS, false);
 	const bool polynomial = mode == MBA_STREAM_POLY;
-	const bool semi = mode == MBA_STREAM_MASKED;
+	const bool lazy = mode == MBA_STREAM_LAZY;
+	const bool semi = mode == MBA_STREAM_MASKED || lazy;
 	const bool dag = mode == MBA_STREAM_DAG;
 	const bool wordpoly = mode == MBA_STREAM_WORDPOLY;
 	const bool hybrid = mode == MBA_STREAM_HYBRID;
 	bool masked = false, recovered = false;
 	MbaReg *inputs[MBA_PACKED_INPUTS];
+	MbaLexeme lexemes[64] = {0};
+	const size_t reglen = strlen (reg);
+	static const ut64 word_columns[4][16] = {
+		{0, UT64_MAX, 0, UT64_MAX, 0, UT64_MAX, 0, UT64_MAX, 0, UT64_MAX, 0, UT64_MAX, 0, UT64_MAX, 0, UT64_MAX},
+		{0, 0, UT64_MAX, UT64_MAX, 0, 0, UT64_MAX, UT64_MAX, 0, 0, UT64_MAX, UT64_MAX, 0, 0, UT64_MAX, UT64_MAX},
+		{0, 0, 0, 0, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX, 0, 0, 0, 0, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX},
+		{0, 0, 0, 0, 0, 0, 0, 0, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX, UT64_MAX}
+	};
 	static const ut64 columns[] = {
 		0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
 		0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL
@@ -6125,9 +6540,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			return NULL;
 		}
 		const char *start = input.a;
-		while (input.a < input.b && *input.a != ',') {
-			input.a++;
-		}
+		input.a = mba_token_end (start, input.b);
 		const RStrs token = r_strs_new (start, input.a);
 		input.a += input.a < input.b;
 		if (r_strs_empty (token)) {
@@ -6137,23 +6550,35 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		const size_t len = r_strs_len (token);
 		if (ch >= 'a' && ch <= 'z') {
 			// The only write may be to the requested register, at the end.
-			if (r_strs_equals_str (token, reg) && r_strs_equals_str (input, "=")) {
+			if (input.b - input.a == 1 && *input.a == '='
+					&& len == reglen && !memcmp (token.a, reg, len)) {
 				if (depth != 1) {
 					return NULL;
 				}
 				break;
 			}
-			MbaReg *slot = mba_reg (&scratch, token);
-			if (!slot || slot->item->type != R_REG_TYPE_GPR || slot->item->size != target->size || slot->item->offset % 8 || depth == capacity) {
+			if (depth == capacity) {
 				return NULL;
 			}
+			MbaLexeme *entry = mba_lexeme (lexemes, token, len);
 			int j;
-			for (j = 0; j < nin && inputs[j] != slot; j++) {}
-			if (j == nin) {
-				if (nin == ((polynomial || wordpoly)? 2: semi? MBA_SEMI_VARS: hybrid? MBA_HYBRID_INPUTS: MBA_PACKED_INPUTS)) {
+			MbaReg *slot;
+			if (mba_lexeme_matches (entry, token, len)) {
+				j = entry->value;
+				slot = inputs[j];
+			} else {
+				slot = mba_reg (&scratch, token);
+				if (!slot || slot->item->type != R_REG_TYPE_GPR || slot->item->size != target->size || slot->item->offset % 8) {
 					return NULL;
 				}
-				inputs[nin++] = slot;
+				for (j = 0; j < nin && inputs[j] != slot; j++) {}
+				if (j == nin) {
+					if (nin == ((polynomial || wordpoly)? 2: semi? MBA_SEMI_VARS: hybrid? MBA_HYBRID_INPUTS: MBA_PACKED_INPUTS)) {
+						return NULL;
+					}
+					inputs[nin++] = slot;
+				}
+				*entry = (MbaLexeme){ token.a, len, j };
 			}
 			MbaStreamValue *v = &stack[depth++];
 			if (dag) {
@@ -6175,9 +6600,13 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 				v->kind = MBA_STREAM_BOOL;
 				if (semi) {
 					v->arity = nin;
-					unsigned r;
-					for (r = 0; r < (1U << nin); r++) {
-						v->rows[r] = (r & (1U << j))? state->mask: 0;
+					if (state->mask == UT64_MAX) {
+						memcpy (v->rows, word_columns[j], (1U << nin) * sizeof (ut64));
+					} else {
+						unsigned r;
+						for (r = 0; r < (1U << nin); r++) {
+							v->rows[r] = word_columns[j][r] & state->mask;
+						}
 					}
 				} else {
 					v->rows[0] = columns[j];
@@ -6186,17 +6615,26 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			continue;
 		}
 		if ((ch >= '0' && ch <= '9') || (ch == '-' && len == 2 && token.a[1] == '1')) {
-			ut64 literal;
-			if (depth == capacity || !mba_parse_number (token, &literal)) {
+			if (depth == capacity) {
 				return NULL;
 			}
-			literal &= state->mask;
+			ut64 literal;
+			MbaLexeme *entry = mba_lexeme (lexemes, token, len);
+			if (mba_lexeme_matches (entry, token, len)) {
+				literal = entry->value;
+			} else {
+				if (!mba_parse_number (token, &literal)) {
+					return NULL;
+				}
+				literal &= state->mask;
+				*entry = (MbaLexeme){ token.a, len, literal };
+			}
 			masked |= dag && literal && literal != state->mask;
 			stack[depth].kind = MBA_STREAM_CONST;
 			stack[depth++].rows[0] = dag? mba_number (&alg, literal): literal;
 			continue;
 		}
-		if (depth < 2 || len != 1 || !strchr ("+-*&|^", ch)) {
+		if (depth < 2 || len != 1 || !mba_stream_operator (ch)) {
 			return NULL;
 		}
 		MbaStreamValue *b = &stack[--depth], *a = &stack[depth - 1];
@@ -6223,7 +6661,8 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			continue;
 		}
 		if (semi) {
-			if (!mba_semi_op (a, b, ch, nin, target->size, state->mask, &budget)) {
+			if (!(lazy? mba_lazy_op (lazy_ctx, a, b, ch, nin, state->mask, &budget):
+				mba_semi_op (a, b, ch, nin, target->size, state->mask, &budget))) {
 				return NULL;
 			}
 			continue;
@@ -6407,7 +6846,8 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			mba_accumulate (&alg, &p, (MbaTerm){ i, alg.mask, 0 - coef[i] });
 		}
 	}
-	ut16 id = semi? mba_semi_extract (&alg, &stack[0], nin, target->size): mba_extract (&alg, &p, 0);
+	ut16 id = lazy? mba_lazy_extract (&alg, &stack[0], nin, target->size, lazy_ctx):
+		semi? mba_semi_extract (&alg, &stack[0], nin, target->size): mba_extract (&alg, &p, 0);
 	if (!polynomial && !semi && !wordpoly && id && !alg.failed) {
 		if (recovered) {
 			id = mba_affine_pair (&alg, &p, id);
@@ -6455,12 +6895,14 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 
 static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, MbaStreamKind mode, MbaStreamKind *retry) {
 	const bool polynomial = mode == MBA_STREAM_POLY;
-	const bool semi = mode == MBA_STREAM_MASKED;
+	const bool lazy = mode == MBA_STREAM_LAZY;
+	const bool semi = mode == MBA_STREAM_MASKED || lazy;
 	if (target->size != 32 && target->size != 64) {
 		return NULL;
 	}
 	const int capacity = polynomial || (semi && strlen (expr) >= 1024)? 128: 64;
-	const unsigned rows = mode == MBA_STREAM_HYBRID? MBA_HYBRID_COEFS:
+	const unsigned rows = lazy? 1 + 2 * MBA_LAZY_TERMS:
+		mode == MBA_STREAM_HYBRID? MBA_HYBRID_COEFS:
 		mode == MBA_STREAM_WORDPOLY? MBA_WORDPOLY_COEFS:
 		polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
 		semi? 1 + ((1U << MBA_SEMI_VARS) - 1) * target->size:
@@ -6471,7 +6913,7 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 	// Dense polynomial slots are cleared when first materialized;
 	// linear, DAG and word-polynomial slots initialize every live row.
 	ut64 *storage = count <= R_ARRAY_SIZE (inline_storage)? inline_storage
-		: semi? R_NEWS (ut64, count): malloc (count * sizeof (ut64));
+		: semi && !lazy? R_NEWS (ut64, count): malloc (count * sizeof (ut64));
 	if (!storage) {
 		return NULL;
 	}
@@ -6479,7 +6921,13 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 	for (i = 0; i < capacity; i++) {
 		stack[i].rows = storage + i * rows;
 	}
-	RStrBuf *out = mba_stream_kind (state, target, expr, reg, mode, stack, capacity, retry);
+	MbaLazyContext *ctx = lazy? R_NEW (MbaLazyContext): NULL;
+	if (ctx) {
+		memset (ctx->heads, 0, sizeof (ctx->heads));
+		ctx->count = 0;
+	}
+	RStrBuf *out = lazy && !ctx? NULL: mba_stream_kind (state, target, expr, reg, mode, stack, capacity, retry, ctx);
+	free (ctx);
 	if (storage != inline_storage) {
 		free (storage);
 	}
@@ -6495,6 +6943,12 @@ static RStrBuf *mba_stream(const MbaState *state, const RRegItem *target, const 
 	}
 	if (retry == MBA_STREAM_DAG) {
 		return NULL;
+	}
+	if (retry == MBA_STREAM_MASKED && strlen (expr) >= 512) {
+		out = mba_stream_mode (state, target, expr, reg, MBA_STREAM_LAZY, NULL);
+		if (out) {
+			return out;
+		}
 	}
 	out = mba_stream_mode (state, target, expr, reg, retry, NULL);
 	if (!out && retry == MBA_STREAM_WORDPOLY && strlen (expr) >= 512) {
