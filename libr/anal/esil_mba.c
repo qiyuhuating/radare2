@@ -198,7 +198,8 @@ static ut16 mba_read(MbaState *state, MbaReg *reg) {
 		return reg->value;
 	}
 	bool modified = reg->written;
-	for (ut64 overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
+	ut64 overlapping;
+	for (overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
 		const MbaReg *other = &state->regs[r_bits_ctz64 (overlapping)];
 		if (other->written) {
 			// Only a containing definition at the same little-endian offset
@@ -217,7 +218,8 @@ static ut16 mba_read(MbaState *state, MbaReg *reg) {
 	// Tie low reads to a known full-width input (e.g. eax ^ rax).
 	MbaReg *input = reg;
 	if (state->low_alias && reg->item->size < state->bits) {
-		for (ut64 overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
+		ut64 overlapping;
+		for (overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
 			MbaReg *other = &state->regs[r_bits_ctz64 (overlapping)];
 			const RRegItem *ri = other->item;
 			if (ri->type == R_REG_TYPE_GPR && ri->offset == reg->item->offset && ri->size == state->bits) {
@@ -234,7 +236,8 @@ static ut16 mba_read(MbaState *state, MbaReg *reg) {
 }
 
 static void mba_write(MbaState *state, MbaReg *reg, ut16 value, bool materialized) {
-	for (ut64 overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
+	ut64 overlapping;
+	for (overlapping = reg->overlaps; overlapping; overlapping &= overlapping - 1) {
 		state->regs[r_bits_ctz64 (overlapping)].value = 0;
 	}
 	reg->written = true;
@@ -879,7 +882,8 @@ static bool mba_guarded_choice(const MbaState *state, int ops, ut64 *value, ut16
 	ut64 values[MBA_NODES] = {0};
 	bool constant = true;
 	unsigned candidates = (1U << state->npaths) - 1;
-	for (int row = 0; row < (1 << n); row++) {
+	int row;
+	for (row = 0; row < (1 << n); row++) {
 		if (row) {
 			const int flip = r_bits_ctz32 (row);
 			values[input[flip]] ^= toggle[flip];
@@ -997,7 +1001,8 @@ static bool mba_path_congruent(const MbaState *state, int path, ut16 reference) 
 	}
 	// Bounded fixed point: a late equality can change an earlier class.
 	// Keys encode exact operand classes; the hash is only a lookup aid.
-	for (int pass = 0; pass < MBA_BRANCH_BITS + 1; pass++) {
+	int pass;
+	for (pass = 0; pass < MBA_BRANCH_BITS + 1; pass++) {
 		ut16 slots[MBA_NODES * 2] = {0};
 		ut32 keys[MBA_NODES * 2];
 		bool changed = false;
@@ -1074,7 +1079,8 @@ static ut16 mba_guarded_congruence(const MbaState *state, int ops) {
 	// Try the cheapest reference and one alternative. This caps the
 	// congruence work even when the slice explores eight paths.
 	ut16 refs[2] = {0};
-	for (int p = 0; p < state->npaths; p++) {
+	int p;
+	for (p = 0; p < state->npaths; p++) {
 		const ut16 root = state->roots[p];
 		if (root == refs[0] || root == refs[1] || state->nodes[root].cost > ops) {
 			continue;
@@ -1086,7 +1092,8 @@ static ut16 mba_guarded_congruence(const MbaState *state, int ops) {
 			refs[1] = root;
 		}
 	}
-	for (int i = 0; i < 2 && refs[i]; i++) {
+	int i;
+	for (i = 0; i < 2 && refs[i]; i++) {
 		int p;
 		for (p = 0; p < state->npaths; p++) {
 			if (!mba_path_congruent (state, p, refs[i])) {
@@ -1373,14 +1380,16 @@ static ut16 mba_known_apply(MbaAlgebra *alg, MbaKnown *known, char op, ut16 a, u
 		if (!id && op == '&') {
 			// A mask can discard either whole operand of an OR. The
 			// remaining operand may still need the same mask.
-			for (int side = 0; side < 2 && !id; side++) {
+			int side;
+			for (side = 0; side < 2 && !id; side++) {
 				const ut16 m = side? b: a, value = side? a: b;
 				const MbaNode *n = &alg->nodes[value];
 				if (n->op != '|' || alg->nodes[m].op != 'n') {
 					continue;
 				}
 				const ut64 bits = alg->nodes[m].literal;
-				for (int j = 0; j < 2; j++) {
+				int j;
+				for (j = 0; j < 2; j++) {
 					const ut16 dead = j? n->a: n->b, live = j? n->b: n->a;
 					if (!(bits & ~known[dead].zero)) {
 						id = !(~bits & ~known[live].zero & mask)? live: mba_intern (alg, '&', m, live, 0);
@@ -1403,7 +1412,8 @@ static ut16 mba_known_apply(MbaAlgebra *alg, MbaKnown *known, char op, ut16 a, u
 static ut16 mba_known_reduce(MbaAlgebra *alg, const MbaNode *nodes, ut16 root, ut64 mask, MbaTerm *terms, int budget) {
 	bool live[MBA_NODES] = {0}, potential = false;
 	live[root] = true;
-	for (int i = root; i > 0; i--) {
+	int i;
+	for (i = root; i > 0; i--) {
 		if (live[i] && nodes[i].op != 'n' && nodes[i].a) {
 			const MbaNode *n = &nodes[i], *a = &nodes[n->a], *b = &nodes[n->b];
 			if (n->op == '>' && mask != UT64_MAX) {
@@ -1422,7 +1432,7 @@ static ut16 mba_known_reduce(MbaAlgebra *alg, const MbaNode *nodes, ut16 root, u
 	alg->nodes[0].cost = UT8_MAX;
 	ut16 map[MBA_NODES] = {0};
 	MbaKnown known[MBA_NODES] = {{0}};
-	for (int i = 1; i <= root; i++) {
+	for (i = 1; i <= root; i++) {
 		if (!live[i]) {
 			continue;
 		}
@@ -1469,7 +1479,8 @@ static ut16 mba_finite_reduce(MbaAlgebra *alg, const MbaState *state, ut16 root,
 	alg->nodes[0].cost = UT8_MAX;
 	const unsigned rows = 1U << n;
 	ut64 values[MBA_NODES] = {0}, coeff[1 << MBA_PACKED_INPUTS];
-	for (unsigned row = 0; row < rows; row++) {
+	unsigned row;
+	for (row = 0; row < rows; row++) {
 		if (row) {
 			const int flip = r_bits_ctz32 (row);
 			values[input[flip]] ^= toggle[flip];
@@ -1479,8 +1490,10 @@ static ut16 mba_finite_reduce(MbaAlgebra *alg, const MbaState *state, ut16 root,
 		}
 		coeff[row ^ (row >> 1)] = values[root] & alg->mask;
 	}
-	for (unsigned i = 1; i < rows; i *= 2) {
-		for (unsigned j = 0; j < rows; j++) {
+	unsigned i;
+	for (i = 1; i < rows; i *= 2) {
+		unsigned j;
+		for (j = 0; j < rows; j++) {
 			if (j & i) {
 				coeff[j] -= coeff[j ^ i];
 			}
@@ -1488,7 +1501,8 @@ static ut16 mba_finite_reduce(MbaAlgebra *alg, const MbaState *state, ut16 root,
 	}
 	ut16 regs[MBA_NODES] = {0};
 	unsigned used = 0;
-	for (unsigned r = 1; r < rows; r++) {
+	unsigned r;
+	for (r = 1; r < rows; r++) {
 		if (coeff[r] & alg->mask) {
 			used |= r;
 		}
@@ -1514,23 +1528,24 @@ static ut16 mba_finite_reduce(MbaAlgebra *alg, const MbaState *state, ut16 root,
 		}
 	}
 	// Normalized bit atoms use 0/1 rather than the uniform MBA -1/0 encoding.
-	for (int i = 0; i < n; i++) {
-		if (!(used & (1U << i))) {
+	int k;
+	for (k = 0; k < n; k++) {
+		if (!(used & (1U << k))) {
 			alg->atoms[alg->natoms++] = 0;
 			continue;
 		}
-		ut16 reg = regs[input[i]];
+		ut16 reg = regs[input[k]];
 		if (!reg) {
-			reg = regs[input[i]] = alg->nnodes++;
-			alg->nodes[reg] = state->nodes[input[i]];
+			reg = regs[input[k]] = alg->nnodes++;
+			alg->nodes[reg] = state->nodes[input[k]];
 		}
-		const unsigned bit = r_bits_ctz64 (toggle[i]);
+		const unsigned bit = r_bits_ctz64 (toggle[k]);
 		ut16 atom = bit? mba_intern (alg, '>', mba_number (alg, bit), reg, 0): reg;
 		atom = mba_intern (alg, '&', atom, mba_number (alg, 1), 0);
 		alg->atoms[alg->natoms++] = atom;
 	}
 	MbaForm form = { .constant = coeff[0] & alg->mask };
-	for (unsigned r = 1; r < rows; r++) {
+	for (r = 1; r < rows; r++) {
 		mba_accumulate (alg, &form, (MbaTerm){ r, alg->mask, coeff[r] });
 	}
 	return mba_extract (alg, &form, 0);
@@ -1751,7 +1766,8 @@ static bool mba_guard(MbaState *state, MbaOperand guard, ut64 *value) {
 	// without enumerating any of the input word's 64 individual bits.
 	bool live[MBA_NODES] = {0};
 	live[id] = true;
-	for (int i = id; i > 0; i--) {
+	int i;
+	for (i = id; i > 0; i--) {
 		if (live[i] && state->nodes[i].a) {
 			live[state->nodes[i].a] = true;
 			live[state->nodes[i].b] = true;
@@ -2356,14 +2372,18 @@ static bool mba_poly_op(MbaStreamValue *a, const MbaStreamValue *b, char op, int
 			return false;
 		}
 		ut64 tmp[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
-		for (unsigned y = ad? 0: ay; y <= ay; y++) {
-			for (unsigned x = ad? 0: ax; x <= ax; x++) {
+		unsigned y;
+		for (y = ad? 0: ay; y <= ay; y++) {
+			unsigned x;
+			for (x = ad? 0: ax; x <= ax; x++) {
 				const ut64 c = mba_poly_at (a, x, y);
 				if (!c) {
 					continue;
 				}
-				for (unsigned j = bd? 0: by; j <= by; j++) {
-					for (unsigned i = bd? 0: bx; i <= bx; i++) {
+				unsigned j;
+				for (j = bd? 0: by; j <= by; j++) {
+					unsigned i;
+					for (i = bd? 0: bx; i <= bx; i++) {
 						tmp[(y + j) * MBA_POLY_SIDE + x + i] += c * mba_poly_at (b, i, j);
 					}
 				}
@@ -2379,15 +2399,19 @@ static bool mba_poly_op(MbaStreamValue *a, const MbaStreamValue *b, char op, int
 			a->rows[ay * MBA_POLY_SIDE + ax] = c;
 		}
 		if (op == '-') {
-			for (unsigned y = 0; y <= ay; y++) {
-				for (unsigned x = 0; x <= ax; x++) {
+			unsigned y;
+			for (y = 0; y <= ay; y++) {
+				unsigned x;
+				for (x = 0; x <= ax; x++) {
 					const unsigned i = y * MBA_POLY_SIDE + x;
 					a->rows[i] = 0 - a->rows[i];
 				}
 			}
 		}
-		for (unsigned y = bd? 0: by; y <= by; y++) {
-			for (unsigned x = bd? 0: bx; x <= bx; x++) {
+		unsigned y;
+		for (y = bd? 0: by; y <= by; y++) {
+			unsigned x;
+			for (x = bd? 0: bx; x <= bx; x++) {
 				a->rows[y * MBA_POLY_SIDE + x] += mba_poly_at (b, x, y);
 			}
 		}
@@ -2429,7 +2453,8 @@ static bool mba_semi_op(MbaStreamValue *a, const MbaStreamValue *b, char op,
 		}
 		// Descending rows preserve the old truth table when it repeats
 		// across a newly discovered input dimension.
-		for (unsigned r = rows; r-- > 0;) {
+		unsigned r;
+		for (r = rows; r-- > 0;) {
 			const ut64 u = a->kind == MBA_STREAM_CONST? x: a->rows[r & ((1U << a->arity) - 1)];
 			const ut64 v = b->kind == MBA_STREAM_CONST? y: b->rows[r & ((1U << b->arity) - 1)];
 			mba_eval (op, u, v, &a->rows[r]);
@@ -2450,8 +2475,10 @@ static bool mba_semi_op(MbaStreamValue *a, const MbaStreamValue *b, char op,
 		memcpy (saved, a->rows, (1U << a->arity) * sizeof (ut64));
 		old = saved;
 	}
-	for (unsigned r = rows; --r > 0;) {
-		for (unsigned bit = 0; bit < width; bit++) {
+	unsigned r;
+	for (r = rows; --r > 0;) {
+		unsigned bit;
+		for (bit = 0; bit < width; bit++) {
 			const ut64 u = mba_semi_delta (a, old, r, bit, width);
 			const ut64 v = mba_semi_delta (b, b->rows, r, bit, width);
 			a->rows[1 + (r - 1) * width + bit] = op == '*'?
@@ -2474,7 +2501,8 @@ static bool mba_semi_unscale(ut64 scale, ut64 value, ut64 mask, ut64 *result) {
 	}
 	const ut64 odd = scale >> shift;
 	ut64 inv = 1;
-	for (int i = 0; i < 6; i++) {
+	int i;
+	for (i = 0; i < 6; i++) {
 		inv *= 2 - odd * inv;
 	}
 	*result = ((value >> shift) * inv) & (mask >> shift);
@@ -2486,7 +2514,8 @@ static bool mba_semi_unscale(ut64 scale, ut64 value, ut64 mask, ut64 *result) {
 static ut16 mba_semi_unary(MbaAlgebra *alg, const MbaStreamValue *v, unsigned width, unsigned atom) {
 	const unsigned row = 1U << atom;
 	ut64 scale = 0;
-	for (unsigned bit = 0; bit < width; bit++) {
+	unsigned bit;
+	for (bit = 0; bit < width; bit++) {
 		const ut64 q = alg->mask >> bit;
 		const ut64 c = mba_semi_delta (v, v->rows, row, bit, width) & q;
 		if (c) {
@@ -2498,7 +2527,8 @@ static ut16 mba_semi_unary(MbaAlgebra *alg, const MbaStreamValue *v, unsigned wi
 		return mba_number (alg, v->rows[0]);
 	}
 	ut16 best = 0;
-	for (int sign = 0; sign < 2; sign++, scale = 0 - scale) {
+	int sign;
+	for (sign = 0; sign < 2; sign++, scale = 0 - scale) {
 		ut64 live = 0, flip = 0, ambiguous = 0;
 		unsigned bit;
 		for (bit = 0; bit < width; bit++) {
@@ -2561,7 +2591,8 @@ static ut16 mba_semi_two(MbaAlgebra *alg, const MbaStreamValue *v, unsigned widt
 	ut64 c[2] = {0}, masks[2] = {0}, ambiguous = 0;
 	unsigned n = 0;
 	const unsigned row = 1U << atom;
-	for (unsigned bit = 0; bit < width; bit++) {
+	unsigned bit;
+	for (bit = 0; bit < width; bit++) {
 		const ut64 q = alg->mask >> bit, d = mba_semi_delta (v, v->rows, row, bit, width) & q;
 		unsigned j;
 		for (j = 0; j < n; j++) {
@@ -2584,8 +2615,10 @@ static ut16 mba_semi_two(MbaAlgebra *alg, const MbaStreamValue *v, unsigned widt
 		return 0;
 	}
 	ut16 best = 0;
-	for (unsigned orient = 0; orient < 2; orient++) {
-		for (unsigned top = 0; top < 3; top++) {
+	unsigned orient;
+	for (orient = 0; orient < 2; orient++) {
+		unsigned top;
+		for (top = 0; top < 3; top++) {
 			ut64 m = masks[orient ^ 1];
 			ut64 u = c[orient], k = (c[orient ^ 1] - u) & alg->mask;
 			const bool complemented = top != 0;
@@ -2602,7 +2635,8 @@ static ut16 mba_semi_two(MbaAlgebra *alg, const MbaStreamValue *v, unsigned widt
 			ut64 offset = v->rows[0] & alg->mask;
 			if (complemented) {
 				offset = (offset - k * m) & alg->mask;
-				for (ut64 bits = ambiguous; bits; bits &= bits - 1) {
+				ut64 bits;
+				for (bits = ambiguous; bits; bits &= bits - 1) {
 					const ut64 bit = bits & (0 - bits);
 					const ut64 adjustment = (k * bit * ((m & bit)? UT64_MAX: 1)) & alg->mask;
 					if (adjustment == offset) {
@@ -2672,10 +2706,12 @@ static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
 	const unsigned rows = 1U << nin, all = (1U << rows) - 1;
 	unsigned profile[64] = {0};
 	ut64 base = 0, forced = 0, wild = 0;
-	for (unsigned bit = 0; bit < width; bit++) {
+	unsigned bit;
+	for (bit = 0; bit < width; bit++) {
 		const ut64 q = alg->mask >> bit, pos = scale & q, neg = (0 - scale) & q, m = 1ULL << bit;
 		bool positive = false, negative = false;
-		for (unsigned r = 1; r < rows; r++) {
+		unsigned r;
+		for (r = 1; r < rows; r++) {
 			const ut64 d = mba_semi_delta (v, v->rows, r, bit, width) & q;
 			if (!d) {
 				continue;
@@ -2702,14 +2738,14 @@ static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
 		base = desired;
 	}
 	const ut64 offset = (v->rows[0] - scale * base) & alg->mask;
-	for (unsigned bit = 0; bit < width; bit++) {
+	for (bit = 0; bit < width; bit++) {
 		if (base & (1ULL << bit)) {
 			profile[bit] ^= all;
 		}
 	}
 	unsigned pattern[64], count = 0;
 	ut64 masks[64] = {0};
-	for (unsigned bit = 0; bit < width; bit++) {
+	for (bit = 0; bit < width; bit++) {
 		const ut64 m = 1ULL << bit;
 		if (wild & m) {
 			continue;
@@ -2727,7 +2763,8 @@ static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
 	// If every varying bit uses a table or its complement, encode it
 	// as a single masked XOR rather than disjoint Boolean expressions.
 	unsigned first = 0;
-	for (unsigned i = 0; i < count; i++) {
+	unsigned i;
+	for (i = 0; i < count; i++) {
 		if (pattern[i] && pattern[i] != all) {
 			first = pattern[i];
 			break;
@@ -2735,7 +2772,7 @@ static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
 	}
 	bool pair = first != 0;
 	ut64 live = wild, flip = 0;
-	for (unsigned i = 0; pair && i < count; i++) {
+	for (i = 0; pair && i < count; i++) {
 		if (pattern[i] == all) {
 			flip |= masks[i];
 		} else if (pattern[i] == first || pattern[i] == (first ^ all)) {
@@ -2759,7 +2796,8 @@ static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
 	} else {
 		// Independent truth profiles occupy disjoint bit positions.
 		masks[0] |= wild;
-		for (unsigned i = 0; i < count; i++) {
+		unsigned i;
+		for (i = 0; i < count; i++) {
 			if (!pattern[i]) {
 				continue;
 			}
@@ -2784,9 +2822,11 @@ static ut16 mba_semi_profile(MbaAlgebra *alg, const MbaStreamValue *v,
 
 static ut16 mba_semi_scaled(MbaAlgebra *alg, const MbaStreamValue *v, unsigned nin, unsigned width) {
 	ut64 scale = 0;
-	for (unsigned bit = 0; !scale && bit < width; bit++) {
+	unsigned bit;
+	for (bit = 0; !scale && bit < width; bit++) {
 		const ut64 q = alg->mask >> bit;
-		for (unsigned r = 1; r < (1U << nin); r++) {
+		unsigned r;
+		for (r = 1; r < (1U << nin); r++) {
 			const ut64 d = mba_semi_delta (v, v->rows, r, bit, width) & q;
 			if (d) {
 				scale = d > (q >> 1)? d | ~q: d;
@@ -2799,7 +2839,8 @@ static ut16 mba_semi_scaled(MbaAlgebra *alg, const MbaStreamValue *v, unsigned n
 	}
 	ut16 id = 0;
 	MbaAlgebra original = *alg;
-	for (unsigned sign = 0; sign < 2; sign++, scale = 0 - scale) {
+	unsigned sign;
+	for (sign = 0; sign < 2; sign++, scale = 0 - scale) {
 		MbaAlgebra trial = original;
 		const ut16 next = mba_semi_profile (&trial, v, nin, width, scale);
 		if (next && !trial.failed && (!id || trial.nodes[next].cost < alg->nodes[id].cost)) {
@@ -2818,14 +2859,17 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 	}
 	// Syntactic inputs can disappear after cancellation. Detect effective
 	// unary support from the complete normalized signatures.
-	for (unsigned atom = 0; atom < nin; atom++) {
+	unsigned atom;
+	for (atom = 0; atom < nin; atom++) {
 		bool unary = true;
-		for (unsigned r = 1; unary && r < (1U << nin); r++) {
+		unsigned r;
+		for (r = 1; unary && r < (1U << nin); r++) {
 			const unsigned ref = r & (1U << atom);
 			if (r == ref) {
 				continue;
 			}
-			for (unsigned bit = 0; bit < width; bit++) {
+			unsigned bit;
+			for (bit = 0; bit < width; bit++) {
 				const ut64 q = alg->mask >> bit;
 				if ((mba_semi_delta (v, v->rows, r, bit, width)
 						^ mba_semi_delta (v, v->rows, ref, bit, width)) & q) {
@@ -2849,20 +2893,24 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 	const ut16 scaled = mba_semi_scaled (&scaled_alg, v, nin, width);
 	MbaForm p = { .constant = v->rows[0] & alg->mask };
 	const unsigned rows = 1U << nin;
-	for (unsigned bit = 0; bit < width; bit++) {
+	unsigned bit;
+	for (bit = 0; bit < width; bit++) {
 		const ut64 q = alg->mask >> bit, m = 1ULL << bit;
 		ut64 d[1 << MBA_SEMI_VARS] = {0};
-		for (unsigned r = 1; r < rows; r++) {
+		unsigned r;
+		for (r = 1; r < rows; r++) {
 			d[r] = mba_semi_delta (v, v->rows, r, bit, width);
 		}
-		for (unsigned i = 1; i < rows; i *= 2) {
-			for (unsigned r = 0; r < rows; r++) {
+		unsigned i;
+		for (i = 1; i < rows; i *= 2) {
+			unsigned r;
+			for (r = 0; r < rows; r++) {
 				if (r & i) {
 					d[r] -= d[r ^ i];
 				}
 			}
 		}
-		for (unsigned r = 1; r < rows; r++) {
+		for (r = 1; r < rows; r++) {
 			const ut64 c = d[r] & q;
 			if (!c) {
 				continue;
@@ -2886,7 +2934,8 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 			}
 		}
 	}
-	for (unsigned i = 0; i < p.count; i++) {
+	unsigned i;
+	for (i = 0; i < p.count; i++) {
 		MbaTerm *t = &alg->terms[i];
 		// Extra high bits are irrelevant when their scaled contribution wraps to zero.
 		t->mask |= alg->mask & ~(alg->mask >> r_bits_ctz64 (t->coefficient));
@@ -2894,7 +2943,8 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 	ut16 id = mba_extract (alg, &p, 0);
 	if (!alg->failed) {
 		ut16 direct = 0;
-		for (unsigned i = 0; i < p.count; i++) {
+		unsigned i;
+		for (i = 0; i < p.count; i++) {
 			const MbaTerm t = alg->terms[i];
 			ut16 node = mba_word_term (alg, t);
 			if (t.coefficient != 1) {
@@ -2928,7 +2978,8 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 	live[root] = true;
 	// A node's local operator determines its semantic class. Validate edges
 	// during the reverse dependency walk, before allocating truth tables.
-	for (int i = root; i > 0; i--) {
+	int i;
+	for (i = root; i > 0; i--) {
 		if (!live[i]) {
 			continue;
 		}
@@ -2986,24 +3037,27 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 	const unsigned rows = 1U << nin, width = state->bits;
 	ut64 values[MBA_NODES][1 << MBA_SEMI_VARS];
 	unsigned atom = 0;
-	for (int i = 1; i <= root; i++) {
+	for (i = 1; i <= root; i++) {
 		if (!live[i] || kind[i] == MBA_STREAM_LINEAR) {
 			continue;
 		}
 		const MbaNode *n = &state->nodes[i];
 		if (kind[i] == MBA_STREAM_CONST) {
-			for (unsigned r = 0; r < rows; r++) {
+			unsigned r;
+			for (r = 0; r < rows; r++) {
 				values[i][r] = n->literal & state->mask;
 			}
 		} else if (n->op == 'i') {
 			alg->atoms[alg->natoms++] = alg->nnodes;
 			alg->nodes[alg->nnodes++] = *n;
-			for (unsigned r = 0; r < rows; r++) {
+			unsigned r;
+			for (r = 0; r < rows; r++) {
 				values[i][r] = (r & (1U << atom))? state->mask: 0;
 			}
 			atom++;
 		} else {
-			for (unsigned r = 0; r < rows; r++) {
+			unsigned r;
+			for (r = 0; r < rows; r++) {
 				mba_eval (n->op, values[n->a][r], values[n->b][r], &values[i][r]);
 			}
 		}
@@ -3011,7 +3065,7 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 	ut64 weight[MBA_NODES] = {0};
 	ut64 signature[1 + ((1U << MBA_SEMI_VARS) - 1) * 64] = {0};
 	weight[root] = 1;
-	for (int i = root; i > 0; i--) {
+	for (i = root; i > 0; i--) {
 		const ut64 w = weight[i] & state->mask;
 		if (!live[i] || !w) {
 			continue;
@@ -3022,7 +3076,8 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 		} else if (kind[i] == MBA_STREAM_BOOL) {
 			const ut64 zero = values[i][0];
 			signature[0] += w * zero;
-			for (unsigned r = 1; r < rows; r++) {
+			unsigned r;
+			for (r = 1; r < rows; r++) {
 				ut64 diff = values[i][r] ^ zero;
 				while (diff) {
 					const unsigned bit = r_bits_ctz64 (diff);
@@ -3104,7 +3159,8 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 				v->kind = MBA_STREAM_BOOL;
 				if (semi) {
 					v->arity = nin;
-					for (unsigned r = 0; r < (1U << nin); r++) {
+					unsigned r;
+					for (r = 0; r < (1U << nin); r++) {
 						v->rows[r] = (r & (1U << j))? state->mask: 0;
 					}
 				} else {
@@ -3170,12 +3226,14 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		const unsigned rows = 1U << nin;
 		if (a->kind == MBA_STREAM_LINEAR && a->arity < (unsigned)nin) {
 			const unsigned prev = 1U << a->arity;
-			for (unsigned row = prev; row < rows; row += prev) {
+			unsigned row;
+			for (row = prev; row < rows; row += prev) {
 				memcpy (a->rows + row, a->rows, prev * sizeof (ut64));
 			}
 			a->arity = nin;
 		}
-		for (unsigned row = 0; row < rows; row++) {
+		unsigned row;
+		for (row = 0; row < rows; row++) {
 			ut64 result;
 			mba_eval (ch, mba_stream_row (a, row, x), mba_stream_row (b, row, y), &result);
 			a->rows[row] = result & state->mask;
@@ -3195,29 +3253,37 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		// Higher coefficients vanish iff the word polynomial is affine on
 		// every integer input, not merely on the evaluated sample points.
 		ut64 t[MBA_POLY_SIDE][MBA_POLY_SIDE] = {{1}};
-		for (unsigned n = 1; n <= R_MAX (dx, dy); n++) {
-			for (unsigned k = 1; k <= n; k++) {
+		unsigned n;
+		for (n = 1; n <= R_MAX (dx, dy); n++) {
+			unsigned k;
+			for (k = 1; k <= n; k++) {
 				t[n][k] = k * (t[n - 1][k] + t[n - 1][k - 1]);
 			}
 		}
 		ut64 tmp[MBA_POLY_SIDE][MBA_POLY_SIDE] = {{0}};
-		for (unsigned y = 0; y <= dy; y++) {
-			for (unsigned x = 0; x <= dx; x++) {
+		unsigned y;
+		for (y = 0; y <= dy; y++) {
+			unsigned x;
+			for (x = 0; x <= dx; x++) {
 				const ut64 c = mba_poly_at (&stack[0], x, y);
-				for (unsigned k = 0; c && k <= x; k++) {
+				unsigned k;
+				for (k = 0; c && k <= x; k++) {
 					tmp[y][k] += c * t[x][k];
 				}
 			}
 		}
-		for (unsigned y = 0; y <= dy; y++) {
-			for (unsigned x = 0; x <= dx; x++) {
-				for (unsigned k = 0; tmp[y][x] && k <= y; k++) {
+		for (y = 0; y <= dy; y++) {
+			unsigned x;
+			for (x = 0; x <= dx; x++) {
+				unsigned k;
+				for (k = 0; tmp[y][x] && k <= y; k++) {
 					coef[k * MBA_POLY_SIDE + x] += tmp[y][x] * t[y][k];
 				}
 			}
 		}
-		for (unsigned y = 0; y <= dy; y++) {
-			for (unsigned x = 0; x <= dx; x++) {
+		for (y = 0; y <= dy; y++) {
+			unsigned x;
+			for (x = 0; x <= dx; x++) {
 				if (x + y > 1 && (coef[y * MBA_POLY_SIDE + x] & state->mask)) {
 					return NULL;
 				}
@@ -3226,13 +3292,16 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	} else if (polynomial || semi) {
 		coef[0] = stack[0].rows[0];
 	} else {
-		for (unsigned row = 0; row < rows; row++) {
+		unsigned row;
+		for (row = 0; row < rows; row++) {
 			coef[row] = mba_stream_row (&stack[0], row, stack[0].rows[0]);
 		}
 		// Invert the signature over the subset lattice. Each nonconstant AND
 		// basis element contributes minus one on its selected columns.
-		for (unsigned i = 1; i < rows; i *= 2) {
-			for (unsigned j = 0; j < rows; j++) {
+		unsigned i;
+		for (i = 1; i < rows; i *= 2) {
+			unsigned j;
+			for (j = 0; j < rows; j++) {
 				if (j & i) {
 					coef[j] -= coef[j ^ i];
 				}
@@ -3242,7 +3311,8 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	MbaTerm terms[MBA_TERMS];
 	MbaAlgebra alg = { .terms = terms, .mask = state->mask, .nnodes = 1, .budget = MBA_PRODUCTS };
 	alg.nodes[0].cost = UT8_MAX;
-	for (int i = 0; i < nin; i++) {
+	int i;
+	for (i = 0; i < nin; i++) {
 		alg.atoms[alg.natoms++] = alg.nnodes;
 		alg.nodes[alg.nnodes++] = (MbaNode){ .op = 'i', .input = inputs[i]->item->name };
 	}
@@ -3255,7 +3325,8 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			mba_accumulate (&alg, &p, (MbaTerm){ 2, alg.mask, coef[MBA_POLY_SIDE] });
 		}
 	} else if (!semi) {
-		for (unsigned i = 1; i < rows; i++) {
+		unsigned i;
+		for (i = 1; i < rows; i++) {
 			mba_accumulate (&alg, &p, (MbaTerm){ i, alg.mask, 0 - coef[i] });
 		}
 	}
@@ -3264,7 +3335,8 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		// Modular coefficients need not be represented as signed magnitudes.
 		// Compare a direct affine result to the factored normal form.
 		ut16 direct = 0;
-		for (int i = 0; i < nin; i++) {
+		int i;
+		for (i = 0; i < nin; i++) {
 			const ut64 c = coef[i? MBA_POLY_SIDE: 1] & alg.mask;
 			if (!c) {
 				continue;
@@ -3309,7 +3381,8 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target,
 		free (storage);
 		return NULL;
 	}
-	for (int i = 0; i < capacity; i++) {
+	int i;
+	for (i = 0; i < capacity; i++) {
 		stack[i].rows = storage + i * rows;
 	}
 	RStrBuf *out = mba_stream_kind (state, target, expr, reg, polynomial, semi, stack, capacity);
@@ -3469,7 +3542,8 @@ static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, 
 	ut16 root = state.roots[0];
 	// Compare after the shared suffix. OR combines exact word equalities
 	// without cancellation between path differences.
-	for (int i = 1; i < state.npaths; i++) {
+	int i;
+	for (i = 1; i < state.npaths; i++) {
 		const ut16 diff = mba_node (&state, (MbaNode){ .op = '-', .a = state.roots[0], .b = state.roots[i] });
 		root = i == 1? diff: mba_node (&state, (MbaNode){ .op = '|', .a = root, .b = diff });
 		if (!root || !diff) {
@@ -3480,7 +3554,8 @@ static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, 
 	if (!streamed && !state.nguards && !state.memory && length >= 64
 			&& strchr (expr, '=') == expr + length - 1) {
 		bool masked = false;
-		for (ut16 i = 1; i < state.nnodes && !masked; i++) {
+		ut16 i;
+		for (i = 1; i < state.nnodes && !masked; i++) {
 			const MbaNode *n = &state.nodes[i];
 			if (n->op != '&' && n->op != '|' && n->op != '^') {
 				continue;

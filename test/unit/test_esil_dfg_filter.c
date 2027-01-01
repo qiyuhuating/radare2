@@ -400,9 +400,11 @@ static bool test_dfg_mba_semilinear(void) {
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	RStrBuf *expr = r_strbuf_new (NULL);
-	for (unsigned i = 0; i < R_ARRAY_SIZE (cases); i++) {
+	unsigned i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
 		r_strbuf_set (expr, cases[i].expr);
-		for (int j = 0; j < 12; j++) {
+		int j;
+		for (j = 0; j < 12; j++) {
 			r_strbuf_append (expr, zero);
 		}
 		r_strbuf_append (expr, ",x0,=");
@@ -413,7 +415,8 @@ static bool test_dfg_mba_semilinear(void) {
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	r_strbuf_set (expr, "ebx,0x87654321,^,0x80000000,*");
-	for (int j = 0; j < 12; j++) {
+	int j;
+	for (j = 0; j < 12; j++) {
 		r_strbuf_append (expr, ",ecx,0xabcdef,&,edx,0x12345678,^,|,+,ecx,0xabcdef,&,edx,0x12345678,^,&,+,-1,ecx,0xabcdef,&,*,+,-1,edx,0x12345678,^,*,+");
 	}
 	r_strbuf_append (expr, ",eax,=");
@@ -465,15 +468,19 @@ static bool test_dfg_mba_guarded(void) {
 	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
 	REsil *esil = r_esil_new (&opt);
 	esil->anal = anal;
-	for (size_t i = 0; i < R_ARRAY_SIZE (cases); i++) {
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
 		const char *expr = cases[i].expr;
 		RStrBuf *out = r_anal_esil_dfg_filter_expr (anal, expr, "x0", false, false);
 		mu_assert_notnull (out, expr);
 		mu_assert_streq (r_strbuf_get (out), cases[i].expected? cases[i].expected: expr, expr);
-		for (int row = 0; row < 64; row++) {
+		int row;
+		for (row = 0; row < 64; row++) {
 			ut64 init[7], expected = 0;
-			for (int pass = 0; pass < 2; pass++) {
-				for (int j = 0; j < R_ARRAY_SIZE (init); j++) {
+			int pass;
+			for (pass = 0; pass < 2; pass++) {
+				int j;
+				for (j = 0; j < R_ARRAY_SIZE (init); j++) {
 					char name[16];
 					snprintf (name, sizeof (name), "x%d", j);
 					if (!pass) {
@@ -880,7 +887,8 @@ static bool test_dfg_mba_review_compatibility(void) {
 	r_anal_set_reg_profile (anal, NULL);
 	const char *alias = "w1,w0,=,w0,w0,+=,w0,x0,=";
 	const int endians[] = { R_SYS_ENDIAN_BIG, R_SYS_ENDIAN_NONE, R_SYS_ENDIAN_MIDDLE, R_SYS_ENDIAN_BI };
-	for (size_t i = 0; i < R_ARRAY_SIZE (endians); i++) {
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (endians); i++) {
 		r_reg_set_endian (anal->reg, endians[i]);
 		mu_assert_true (filter_is (anal, alias, "x0", alias), "no low-word assumption for non-little endian");
 	}
@@ -911,33 +919,34 @@ static bool test_dfg_mba_long_projection(void) {
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	RStrBuf *expr = r_strbuf_new (NULL);
-	for (int i = 0; i < 200; i++) {
+	int i;
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	const char *suffix = "x1,x0,=,x0,x0,^,x0,=";
 	r_strbuf_append (expr, suffix);
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "project long dead register stores");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 200; i++) {
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	suffix = "0x1234,x1,=[8],0xab,2,x1,+,=[1],x1,[8],x0,=";
 	r_strbuf_append (expr, suffix);
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "preserve overlapping memory writes");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 200; i++) {
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	r_strbuf_append (expr, "x1,[8],x0,=,0x9,x1,=[8]");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,[8],x0,="), "retain load and discard later store");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 200; i++) {
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	r_strbuf_append (expr, "x1,?{,2,x0,=,}{,3,x0,=,}");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "do not project unbounded branch");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 1363; i++) {
+	for (i = 0; i < 1363; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	r_strbuf_append (expr, "x1,x0,=,x0,x0,^,x0,=");
