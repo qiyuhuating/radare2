@@ -507,6 +507,63 @@ static MbaTerm mba_column(MbaAlgebra *alg, const MbaForm *p, int i) {
 	return i < p->count? alg->terms[p->first + i]: (MbaTerm){ 0, p->constant, 1 };
 }
 
+// Describe exact scalar multiples of an arbitrary whole-word base.
+// All arithmetic here is modulo the word width.
+static ut16 mba_scale_base(const MbaAlgebra *alg, ut16 id, ut64 *scale) {
+	*scale = 1;
+	while (id) {
+		const MbaNode *n = &alg->nodes[id];
+		const MbaNode *a = &alg->nodes[n->a], *b = &alg->nodes[n->b];
+		if (n->op == '*' && a->op == 'n') {
+			*scale *= a->literal;
+			id = n->b;
+		} else if (n->op == '*' && b->op == 'n') {
+			*scale *= b->literal;
+			id = n->a;
+		} else if (n->op == '-' && b->op == 'n' && !b->literal) {
+			*scale = 0 - *scale;
+			id = n->a;
+		} else {
+			break;
+		}
+	}
+	*scale &= alg->mask;
+	return id;
+}
+
+// x & -x isolates the least significant set bit. Every even multiple of
+// x has that bit clear; an odd multiple preserves it. The x==0 case also
+// satisfies the identity. This proof is independent of the input word.
+static bool mba_lowbit_zero(const MbaAlgebra *alg, ut64 factors) {
+	const unsigned count = r_bits_popcount64 (factors);
+	if (count < 3 || count > 8) {
+		return false;
+	}
+	ut16 base[8];
+	ut64 scale[8];
+	int i = 0;
+	for (; factors; factors &= factors - 1, i++) {
+		base[i] = mba_scale_base (alg, alg->atoms[r_bits_ctz64 (factors)], &scale[i]);
+	}
+	for (i = 0; i < count; i++) {
+		if (scale[i] != 1) {
+			continue;
+		}
+		bool negative = false, even = false;
+		int j;
+		for (j = 0; j < count; j++) {
+			if (base[i] == base[j]) {
+				negative |= scale[j] == alg->mask;
+				even |= !(scale[j] & 1);
+			}
+		}
+		if (negative && even) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Column product distributes only over forms proved bit-local. Union of
 // factors is idempotent here; it is NOT idempotent in a word product.
 static void mba_intersect(MbaAlgebra *alg, MbaForm *p, const MbaForm *a, const MbaForm *b, ut64 scale) {
@@ -1465,9 +1522,104 @@ static MBA_NOINLINE ut16 mba_unlift_result(MbaAlgebra *alg, const MbaForm *forms
 	return best;
 }
 
-static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need) {
+// A uniform affine form is bit-local exactly when its Boolean column
+// polynomial takes only 0 or 1. Check the complete small support, not
+// sample words. This recovers correlations after a carry-producing island
+// reduces to an OR/XOR/AND expression over previously known words.
+static bool mba_uniform_columns(const MbaAlgebra *alg, const MbaForm *p) {
+	if (p->constant && p->constant != alg->mask) {
+		return false;
+	}
+	ut64 factors = 0;
+	int i;
+	for (i = 0; i < p->count; i++) {
+		const MbaTerm *t = &alg->terms[p->first + i];
+		if (t->mask != alg->mask) {
+			return false;
+		}
+		factors |= t->factors;
+	}
+	if (r_bits_popcount64 (factors) > 4) {
+		return false;
+	}
+	ut64 row = factors;
+	do {
+		ut64 v = !!p->constant;
+		for (i = 0; i < p->count; i++) {
+			const MbaTerm *t = &alg->terms[p->first + i];
+			if ((row & t->factors) == t->factors) {
+				v += t->coefficient;
+			}
+		}
+		if ((v & alg->mask) > 1) {
+			return false;
+		}
+		row = (row - 1) & factors;
+	} while (row != factors);
+	return true;
+}
+
+// If an arithmetic word already appears inside a Boolean intersection
+// on the other side, preserve that shared coordinate for the sum. For
+// example B-(B&A) is a Boolean column (B&~A), even when B itself carries.
+static void mba_add_recover(MbaAlgebra *alg, MbaForm *dest, const MbaForm *src, const MbaForm *other, ut64 scale) {
+	const unsigned index = alg->index[src->best];
+	if (!src->columns && index) {
+		const ut64 atom = 1ULL << (index - 1);
+		int i;
+		for (i = 0; i < other->count; i++) {
+			if (alg->terms[other->first + i].factors & atom) {
+				mba_accumulate (alg, dest, (MbaTerm){ atom, alg->mask, scale });
+				return;
+			}
+		}
+	}
+	mba_add_form (alg, dest, src, scale);
+}
+
+// Restore complete word definitions at an arithmetic boundary, before
+// another Boolean island treats the value as opaque. The old form is
+// untouched unless the bounded expansion fits the remaining arena.
+static void mba_restore_form(MbaAlgebra *alg, MbaForm *p, const MbaForm *forms, const ut16 *aliases, ut64 restorable, bool preserve_columns) {
+	if (!restorable || !p->count || p->count > 8) {
+		return;
+	}
+	int i;
+	for (i = 0; i < p->count; i++) {
+		const MbaTerm *t = &alg->terms[p->first + i];
+		if (t->mask == alg->mask && !(t->factors & (t->factors - 1)) && (t->factors & restorable)) {
+			break;
+		}
+	}
+	if (i == p->count) {
+		return;
+	}
+	if (preserve_columns && mba_uniform_columns (alg, p)) {
+		p->columns = true;
+		return;
+	}
+	const int budget = alg->budget;
+	MbaForm sum = { .first = p->first + p->count };
+	mba_unlift (alg, &sum, p, forms, aliases, 1, 0);
+	if (alg->failed || sum.count > R_MIN (8, p->count + 2)) {
+		alg->failed = false;
+		alg->budget = R_MAX (0, budget - 1);
+		return;
+	}
+	memmove (alg->terms + p->first, alg->terms + sum.first, sum.count * sizeof (MbaTerm));
+	p->constant = sum.constant;
+	p->count = sum.count;
+	p->columns = false;
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_sparse_mode(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need, bool recover) {
 	MbaForm forms[MBA_NODES];
 	forms[0] = (MbaForm){0};
+	ut16 aliases[64];
+	ut64 restorable = 0;
+	if (recover) {
+		memset (aliases, 0, sizeof (aliases));
+	}
 	bool unrestricted = false;
 	int i, used = 0;
 	for (i = 1; i <= root; i++) {
@@ -1496,7 +1648,7 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 			p.best = mba_number (alg, p.constant);
 			p.columns = true;
 		} else {
-			const MbaForm *a = &forms[n->a], *b = &forms[n->b];
+			MbaForm *a = &forms[n->a], *b = &forms[n->b];
 			char op = n->op;
 			// The bottom bit is a Boolean ring even for nonlinear products.
 			if (need[i] == 1) {
@@ -1508,6 +1660,14 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 			}
 			const MbaForm *reuse = NULL;
 			if (op == '&' || op == '|' || op == '^') {
+				if (recover) {
+					if (!a->columns && a->count <= 8 && mba_uniform_columns (alg, a)) {
+						a->columns = true;
+					}
+					if (!b->columns && b->count <= 8 && mba_uniform_columns (alg, b)) {
+						b->columns = true;
+					}
+				}
 				reuse = mba_reuse (state, forms, op, a, b, need[i]);
 				if (!reuse) {
 					reuse = mba_reuse (state, forms, op, b, a, need[i]);
@@ -1539,8 +1699,13 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 				break;
 			case '+':
 			case '-':
-				mba_add_form (alg, &p, a, op == '+'? 1: UT64_MAX);
-				mba_add_form (alg, &p, b, 1);
+				if (recover) {
+					mba_add_recover (alg, &p, a, b, op == '+'? 1: UT64_MAX);
+					mba_add_recover (alg, &p, b, a, 1);
+				} else {
+					mba_add_form (alg, &p, a, op == '+'? 1: UT64_MAX);
+					mba_add_form (alg, &p, b, 1);
+				}
 				break;
 			case '&':
 				mba_intersect (alg, &p, a, b, 1);
@@ -1563,6 +1728,33 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 			}
 			if (alg->failed) {
 				return 0;
+			}
+			if (recover) {
+				if (op == '&' || op == '|' || op == '^') {
+					int k = 0;
+					while (k < p.count) {
+						MbaTerm *t = &alg->terms[p.first + k];
+						if (mba_lowbit_zero (alg, t->factors)) {
+							*t = alg->terms[p.first + --p.count];
+						} else {
+							k++;
+						}
+					}
+					const unsigned ai = alg->index[a->best], bi = alg->index[b->best];
+					if (ai && !a->columns && !aliases[ai - 1]) {
+						aliases[ai - 1] = n->a;
+						restorable |= 1ULL << (ai - 1);
+					}
+					if (bi && !b->columns && !aliases[bi - 1]) {
+						aliases[bi - 1] = n->b;
+						restorable |= 1ULL << (bi - 1);
+					}
+					if (p.count == 1) {
+						mba_restore_form (alg, &p, forms, aliases, restorable, false);
+					}
+				} else if (op == '+' || op == '-' || op == '*') {
+					mba_restore_form (alg, &p, forms, aliases, restorable, true);
+				}
 			}
 			// At a join, canonicalize the offset modulo the observed carry prefix.
 			// Keep bit-local expansions intact: their coefficients also encode columns.
@@ -1645,6 +1837,14 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 		best = candidate;
 	}
 	return best;
+}
+
+static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need) {
+	return mba_sparse_mode (alg, state, live, root, join, need, false);
+}
+
+static MBA_NOINLINE ut16 mba_sparse_recover(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, const ut64 *need) {
+	return mba_sparse_mode (alg, state, live, root, false, need, true);
 }
 
 // Known-one/known-zero facts over the observed word. Carry bounds are
@@ -1945,10 +2145,20 @@ static ut16 mba_finite_reduce(MbaAlgebra *alg, const MbaState *state, ut16 root,
 
 static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root, MbaTerm *terms);
 
+// After a solver wins, the remaining pipeline needs only the graph
+// reachable through its root. Hash tables, caches and speculative nodes
+// beyond that root are private to the completed pass.
+static inline void mba_select_graph(MbaAlgebra *dst, const MbaAlgebra *src, ut16 root) {
+	const unsigned count = root + 1;
+	memcpy (dst->nodes, src->nodes, count * sizeof (MbaNode));
+	dst->nnodes = count;
+	dst->failed = false;
+}
+
 // Re-enter the algebra on a strictly smaller shared DAG, never on an
 // expanded string. A removed carry boundary may expose another exact
 // cancellation. Charge a fixed number of passes and keep only reductions.
-static MBA_NOINLINE ut16 mba_refine(MbaAlgebra *alg, ut16 id, int budget) {
+static MBA_NOINLINE ut16 mba_refine(MbaAlgebra *alg, ut16 id, int budget, bool recover) {
 	MbaState scratch;
 	MbaTerm terms[MBA_TERMS];
 	MbaAlgebra trial;
@@ -1959,36 +2169,143 @@ static MBA_NOINLINE ut16 mba_refine(MbaAlgebra *alg, ut16 id, int budget) {
 	scratch.mask = UT64_MAX;
 	scratch.pure = true;
 	int pass;
-	for (pass = 0; pass < 2 && alg->nodes[id].cost > 2; pass++) {
-		scratch.nnodes = alg->nnodes;
-		memcpy (scratch.nodes, alg->nodes, alg->nnodes * sizeof (MbaNode));
+	for (pass = 0; pass < (recover? 4: 2) && alg->nodes[id].cost > (recover? 1: 2); pass++) {
+		scratch.nnodes = id + 1;
+		memcpy (scratch.nodes, alg->nodes, scratch.nnodes * sizeof (MbaNode));
 		memset (live, 0, (id + 1) * sizeof (bool));
 		live[id] = true;
 		int i, repeated = 0, unique = 0;
+		bool boundary = false;
 		for (i = id; i > 0; i--) {
 			const MbaNode *n = &scratch.nodes[i];
 			if (live[i] && n->a) {
 				repeated += live[n->a] || live[n->b];
+				if (recover && strchr ("&|^", n->op)) {
+					const MbaNode *a = &scratch.nodes[n->a], *b = &scratch.nodes[n->b];
+					boundary |= strchr ("+-*", a->op) || strchr ("+-*", b->op);
+				}
 				live[n->a] = live[n->b] = true;
 				unique++;
 			}
 		}
 		// The tree cost can overestimate the real algebraic work.
 		// Do not refine short ordinary arithmetic trees.
-		if (!repeated && unique < 8) {
+		if (recover? !boundary && !repeated: !repeated && unique < 8) {
 			break;
 		}
 		memset (need, 0, sizeof (need));
 		mba_demand (&scratch, need, id);
-		mba_alg_init (&trial, terms, UT64_MAX, budget, pass == 0);
-		const ut16 next = mba_sparse (&trial, &scratch, live, id, false, need);
+		mba_alg_init (&trial, terms, UT64_MAX, budget, recover || pass == 0);
+		const ut16 next = recover? mba_sparse_recover (&trial, &scratch, live, id, need)
+			: mba_sparse (&trial, &scratch, live, id, false, need);
 		if (!next || trial.failed || trial.nodes[next].cost >= alg->nodes[id].cost) {
 			break;
 		}
 		// Copy only the resulting graph; caller does not reuse the term store.
-		memcpy (alg->nodes, trial.nodes, trial.nnodes * sizeof (MbaNode));
-		alg->nnodes = trial.nnodes;
+		mba_select_graph (alg, &trial, next);
 		id = next;
+	}
+	return id;
+}
+
+// The extra column recovery pass is for uniform Boolean/affine
+// islands. Partial masks and nonlinear word products already have their
+// own solvers; avoid another traversal if the reduced graph has either.
+static bool mba_recover_uniform(const MbaNode *nodes, ut64 mask, ut16 root) {
+	ut64 seen[MBA_NODES / 64] = {0};
+	ut16 todo[MBA_NODES];
+	int depth = 0;
+	todo[depth++] = root;
+	seen[root >> 6] |= 1ULL << (root & 63);
+	while (depth) {
+		const MbaNode *n = &nodes[todo[--depth]];
+		if (!n->a) {
+			continue;
+		}
+		const MbaNode *a = &nodes[n->a], *b = &nodes[n->b];
+		if (n->op == '*' && a->op != 'n' && b->op != 'n') {
+			return false;
+		}
+		if ((n->op == '&' || n->op == '|' || n->op == '^')
+				&& ((a->op == 'n' && a->literal && a->literal != mask)
+					|| (b->op == 'n' && b->literal && b->literal != mask))) {
+			return false;
+		}
+		ut16 child = n->a;
+		int i;
+		for (i = 0; i < 2; i++, child = n->b) {
+			const ut64 bit = 1ULL << (child & 63);
+			if (!(seen[child >> 6] & bit)) {
+				seen[child >> 6] |= bit;
+				todo[depth++] = child;
+			}
+		}
+	}
+	return true;
+}
+
+// Cheap exact root identities for the final emitted tree. The graph is
+// no longer interned or mutated by another algebra pass after this point.
+static ut16 mba_finish_root(MbaAlgebra *alg, ut16 id) {
+	int pass;
+	for (pass = 0; pass < 4 && alg->nodes[id].cost > 1; pass++) {
+		MbaNode *n = &alg->nodes[id];
+		const char op = n->op;
+		if (!strchr ("+-&|^", op)) {
+			break;
+		}
+		ut16 child = n->a, other = n->b;
+		int side;
+		bool changed = false;
+		for (side = 0; side < 2; side++, child = n->b, other = n->a) {
+			const MbaNode *c = &alg->nodes[child];
+			if (op == '+' && c->op == '-' && alg->nodes[c->b].op == 'n' && !alg->nodes[c->b].literal) {
+				n->op = '-';
+				n->a = c->a;
+				n->b = other;
+				changed = true;
+				break;
+			}
+			if (!c->a || (c->a != other && c->b != other)) {
+				continue;
+			}
+			const ut16 rest = c->a == other? c->b: c->a;
+			if ((op == '&' || op == '|') && c->op == op) {
+				id = child;
+				break;
+			}
+			if ((op == '&' && c->op == '|') || (op == '|' && c->op == '&')) {
+				id = other;
+				break;
+			}
+			if (op == '^' && c->op == '^') {
+				id = rest;
+				break;
+			}
+			if (op == '|' && c->op == '^') {
+				n->a = rest;
+				n->b = other;
+				changed = true;
+				break;
+			}
+		}
+		if (side == 2) {
+			const MbaNode *a = &alg->nodes[n->a], *b = &alg->nodes[n->b];
+			const bool same = a->a && b->a && ((a->a == b->a && a->b == b->b)
+				|| (a->a == b->b && a->b == b->a));
+			const bool pair = (a->op == '&' && b->op == '|') || (a->op == '|' && b->op == '&');
+			if (same && pair && (op == '+' || op == '^' || (op == '-' && a->op == '&'))) {
+				n->op = op == '+'? '+': '^';
+				n->a = a->a;
+				n->b = a->b;
+				changed = true;
+			}
+		}
+		if (changed) {
+			n->cost = R_MIN (1 + alg->nodes[n->a].cost + alg->nodes[n->b].cost, UT8_MAX);
+		} else if (side == 2) {
+			break;
+		}
 	}
 	return id;
 }
@@ -2013,7 +2330,7 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		MbaAlgebra trial;
 		const ut16 next = mba_dag_semilinear (&trial, state, root, terms);
 		if (next && !trial.failed && (!id || alg.failed || trial.nodes[next].cost < alg.nodes[id].cost)) {
-			alg = trial;
+			mba_select_graph (&alg, &trial, next);
 			id = next;
 		}
 	}
@@ -2025,7 +2342,7 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		MbaAlgebra trial;
 		const ut16 next = mba_finite_reduce (&trial, state, root, terms);
 		if (next && !trial.failed && (!id || alg.failed || trial.nodes[next].cost < alg.nodes[id].cost)) {
-			alg = trial;
+			mba_select_graph (&alg, &trial, next);
 			id = next;
 		}
 	}
@@ -2034,7 +2351,7 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		const bool reduced = id && !alg.failed;
 		const ut16 next = mba_known_reduce (&trial, reduced? alg.nodes: state->nodes, reduced? id: root, state->mask, terms, state->budget);
 		if (next && !trial.failed && (!reduced || trial.nodes[next].cost < alg.nodes[id].cost)) {
-			alg = trial;
+			mba_select_graph (&alg, &trial, next);
 			id = next;
 		}
 	}
@@ -2045,17 +2362,37 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		mba_alg_init (&trial, terms, state->mask, state->budget, true);
 		const ut16 next = mba_sparse (&trial, state, live, root, false, need);
 		if (next && !trial.failed && (!id || alg.failed || trial.nodes[next].cost < alg.nodes[id].cost)) {
-			alg = trial;
+			mba_select_graph (&alg, &trial, next);
+			id = next;
+		}
+	}
+	if (id && !alg.failed && state->pure && !join && !state->guarded && !state->zero_extend && state->bits == 64
+			&& root >= 48 && ops >= 16 && alg.nodes[id].cost >= 8 && alg.nodes[id].cost + 4 <= ops) {
+		id = mba_refine (&alg, id, state->budget, false);
+	}
+	if (id && !alg.failed && state->pure && !join && !state->guarded && !state->zero_extend && state->bits == 64
+			&& inputs <= 3 && ops >= 4 && alg.nodes[id].cost >= 3 && mba_recover_uniform (alg.nodes, alg.mask, id)) {
+		id = mba_refine (&alg, id, state->budget, true);
+	}
+// If no previous solver reduced the input, the original graph may
+	// still expose shared coordinates not present in an emitted candidate.
+	if (state->pure && !join && !state->guarded && !state->zero_extend && state->bits == 64
+			&& inputs <= 2 && ops >= 5 && (!id || alg.failed || alg.nodes[id].cost >= ops)
+			&& mba_recover_uniform (state->nodes, state->mask, root)) {
+		MbaAlgebra trial;
+		memset (need, 0, sizeof (need));
+		mba_demand (state, need, root);
+		mba_alg_init (&trial, terms, state->mask, state->budget, true);
+		const ut16 next = mba_sparse_recover (&trial, state, live, root, need);
+		if (next && !trial.failed && (!id || alg.failed || trial.nodes[next].cost < alg.nodes[id].cost)) {
+			mba_select_graph (&alg, &trial, next);
 			id = next;
 		}
 	}
 	if (!id || alg.failed) {
 		return NULL;
 	}
-	if (state->pure && !join && !state->guarded && !state->zero_extend && state->bits == 64
-			&& root >= 48 && ops >= 16 && alg.nodes[id].cost >= 8 && alg.nodes[id].cost + 4 <= ops) {
-		id = mba_refine (&alg, id, state->budget);
-	}
+	id = mba_finish_root (&alg, id);
 	const bool extend = state->zero_extend && alg.nodes[id].op != 'n';
 	// A removed guard pays for at most one terminal zero extension.
 	const int cost = alg.nodes[id].cost + (extend && !state->guarded);
@@ -3145,6 +3482,95 @@ static ut64 mba_stream_row(const MbaStreamValue *v, unsigned row, ut64 scalar) {
 		: v->kind == MBA_STREAM_BOOL? 0 - ((scalar >> row) & 1): scalar;
 }
 
+// Materialize an operand once per arithmetic operation. The hot loops
+// can then process dense signature rows without a mode switch per row.
+static void mba_linear_rows(MbaStreamValue *v, unsigned nin, ut64 mask) {
+	const unsigned rows = 1U << nin;
+	unsigned i;
+	if (v->kind == MBA_STREAM_LINEAR) {
+		const unsigned prev = 1U << v->arity;
+		for (i = prev; i < rows; i += prev) {
+			memcpy (v->rows + i, v->rows, prev * sizeof (ut64));
+		}
+	} else {
+		const ut64 c = v->rows[0];
+		if (v->kind == MBA_STREAM_BOOL) {
+			for (i = 0; i < rows; i++) {
+				v->rows[i] = (0 - ((c >> i) & 1)) & mask;
+			}
+		} else {
+			for (i = 0; i < rows; i++) {
+				v->rows[i] = c;
+			}
+		}
+	}
+	v->kind = MBA_STREAM_LINEAR;
+	v->arity = nin;
+}
+
+static void mba_linear_op(MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin, ut64 mask) {
+	const unsigned rows = 1U << nin;
+	unsigned i;
+	const bool al = a->kind == MBA_STREAM_LINEAR, bl = b->kind == MBA_STREAM_LINEAR;
+	const bool ab = a->kind == MBA_STREAM_BOOL, bb = b->kind == MBA_STREAM_BOOL;
+	const ut64 x = a->rows[0], y = b->rows[0];
+	if (al) {
+		mba_linear_rows (a, nin, mask);
+	}
+	if (bl) {
+		mba_linear_rows (b, nin, mask);
+	}
+	if (op == '*') {
+		const bool ac = a->kind == MBA_STREAM_CONST;
+		const MbaStreamValue *v = ac? b: a;
+		const ut64 c = ac? x: y;
+		if (v->kind == MBA_STREAM_BOOL) {
+			const ut64 bits = v->rows[0], neg = (0 - c) & mask;
+			for (i = 0; i < rows; i++) {
+				a->rows[i] = (0 - ((bits >> i) & 1)) & neg;
+			}
+		} else {
+			for (i = 0; i < rows; i++) {
+				a->rows[i] = (v->rows[i] * c) & mask;
+			}
+		}
+	} else if (al && bl) {
+		if (op == '+') {
+			for (i = 0; i < rows; i++) {
+				a->rows[i] = (a->rows[i] + b->rows[i]) & mask;
+			}
+		} else {
+			for (i = 0; i < rows; i++) {
+				a->rows[i] = (b->rows[i] - a->rows[i]) & mask;
+			}
+		}
+	} else if (al && !bb) {
+		if (op == '+') {
+			for (i = 0; i < rows; i++) {
+				a->rows[i] = (a->rows[i] + y) & mask;
+			}
+		} else {
+			for (i = 0; i < rows; i++) {
+				a->rows[i] = (y - a->rows[i]) & mask;
+			}
+		}
+	} else if (bl && !ab) {
+		const ut64 c = op == '+'? x: 0 - x;
+		for (i = 0; i < rows; i++) {
+			a->rows[i] = (b->rows[i] + c) & mask;
+		}
+	} else {
+		// A Boolean signature contributes one all-zero/all-one word per row.
+		for (i = 0; i < rows; i++) {
+			const ut64 u = al? a->rows[i]: ab? 0 - ((x >> i) & 1): x;
+			const ut64 v = bl? b->rows[i]: bb? 0 - ((y >> i) & 1): y;
+			a->rows[i] = (v + (op == '+'? u: 0 - u)) & mask;
+		}
+	}
+	a->kind = MBA_STREAM_LINEAR;
+	a->arity = nin;
+}
+
 static ut64 mba_poly_at(const MbaStreamValue *v, unsigned x, unsigned y) {
 	if (v->kind == MBA_STREAM_CONST) {
 		return x || y? 0: v->rows[0];
@@ -3174,25 +3600,50 @@ static bool mba_poly_op(MbaStreamValue *a, const MbaStreamValue *b, char op, int
 		if ((*budget -= cost) < 0) {
 			return false;
 		}
-		ut64 tmp[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
-		unsigned y;
-		for (y = ad? 0: ay; y <= ay; y++) {
-			unsigned x;
-			for (x = ad? 0: ax; x <= ax; x++) {
-				const ut64 c = mba_poly_at (a, x, y);
-				if (!c) {
-					continue;
+		if (ad && !bd && !bx && !by) {
+			const ut64 c = b->rows[0];
+			unsigned y;
+			for (y = 0; y <= ay; y++) {
+				unsigned x;
+				for (x = 0; x <= ax; x++) {
+					a->rows[y * MBA_POLY_SIDE + x] *= c;
 				}
-				unsigned j;
-				for (j = bd? 0: by; j <= by; j++) {
-					unsigned i;
-					for (i = bd? 0: bx; i <= bx; i++) {
-						tmp[(y + j) * MBA_POLY_SIDE + x + i] += c * mba_poly_at (b, i, j);
+			}
+		} else if (!ad && bd) {
+			const ut64 c = a->rows[0];
+			memset (a->rows, 0, MBA_POLY_SIDE * MBA_POLY_SIDE * sizeof (ut64));
+			unsigned y;
+			for (y = 0; y <= by; y++) {
+				unsigned x;
+				for (x = 0; x <= bx; x++) {
+					a->rows[(y + ay) * MBA_POLY_SIDE + x + ax] = c * b->rows[y * MBA_POLY_SIDE + x];
+				}
+			}
+		} else {
+			ut64 tmp[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
+			unsigned y;
+			for (y = 0; y <= ay; y++) {
+				unsigned x;
+				for (x = 0; x <= ax; x++) {
+					const ut64 c = a->rows[y * MBA_POLY_SIDE + x];
+					if (!c) {
+						continue;
+					}
+					if (!bd) {
+						tmp[(y + by) * MBA_POLY_SIDE + x + bx] = c * b->rows[0];
+						continue;
+					}
+					unsigned j;
+					for (j = 0; j <= by; j++) {
+						unsigned i;
+						for (i = 0; i <= bx; i++) {
+							tmp[(y + j) * MBA_POLY_SIDE + x + i] += c * b->rows[j * MBA_POLY_SIDE + i];
+						}
 					}
 				}
 			}
+			memcpy (a->rows, tmp, sizeof (tmp));
 		}
-		memcpy (a->rows, tmp, sizeof (tmp));
 		a->dense = true;
 	} else {
 		// Materialize the left stack slot once, then accumulate the other.
@@ -4094,24 +4545,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			}
 			return NULL;
 		}
-		// Expand earlier signatures periodically when new variables appear.
-		const unsigned rows = 1U << nin;
-		if (a->kind == MBA_STREAM_LINEAR && a->arity < (unsigned)nin) {
-			const unsigned prev = 1U << a->arity;
-			unsigned row;
-			for (row = prev; row < rows; row += prev) {
-				memcpy (a->rows + row, a->rows, prev * sizeof (ut64));
-			}
-			a->arity = nin;
-		}
-		unsigned row;
-		for (row = 0; row < rows; row++) {
-			ut64 result;
-			mba_eval (ch, mba_stream_row (a, row, x), mba_stream_row (b, row, y), &result);
-			a->rows[row] = result & state->mask;
-		}
-		a->kind = MBA_STREAM_LINEAR;
-		a->arity = nin;
+		mba_linear_op (a, b, ch, nin, state->mask);
 	}
 	if (!r_strs_equals_str (input, "=") || depth != 1 || ops < 2) {
 		return NULL;
@@ -4276,11 +4710,14 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 		polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
 		semi? 1 + ((1U << MBA_SEMI_VARS) - 1) * target->size:
 		mode == MBA_STREAM_DAG? 1: 1U << MBA_PACKED_INPUTS;
-	MbaStreamValue *stack = R_NEWS (MbaStreamValue, capacity);
-	ut64 *storage = R_NEWS (ut64, capacity * rows);
-	if (!stack || !storage) {
-		free (stack);
-		free (storage);
+	MbaStreamValue stack[128];
+	ut64 inline_storage[64 * MBA_WORDPOLY_COEFS];
+	const size_t count = (size_t)capacity * rows;
+	// Dense polynomial slots are cleared when first materialized;
+	// linear, DAG and word-polynomial slots initialize every live row.
+	ut64 *storage = count <= R_ARRAY_SIZE (inline_storage)? inline_storage
+		: semi? R_NEWS (ut64, count): malloc (count * sizeof (ut64));
+	if (!storage) {
 		return NULL;
 	}
 	int i;
@@ -4288,8 +4725,9 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 		stack[i].rows = storage + i * rows;
 	}
 	RStrBuf *out = mba_stream_kind (state, target, expr, reg, mode, stack, capacity, retry);
-	free (storage);
-	free (stack);
+	if (storage != inline_storage) {
+		free (storage);
+	}
 	return out;
 }
 

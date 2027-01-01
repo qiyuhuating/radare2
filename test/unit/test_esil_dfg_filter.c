@@ -1026,6 +1026,42 @@ static bool test_dfg_mba_word_polynomial(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_uniform_recovery(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// A carry-producing word may regain exact bit locality after cancellation.
+	mu_assert_true (filter_is (anal, "x1,x1,0,-,&,x1,0,-,-,x1,&,x0,=", "x0", "0x0,x0,="),
+		"x & (B - (x & B)) vanishes for B=-x");
+	mu_assert_true (filter_is (anal, "x1,x1,1,+,&,x1,1,+,-,x1,&,x0,=", "x0", "0x0,x0,="),
+		"preserve the shared arithmetic coordinate x+1");
+	mu_assert_true (filter_is (anal, "x1,x2,+,1,+,0,-,-1,^,x0,=", "x0", "x1,x2,+,x0,="),
+		"recover the affine word after nested complement and negation");
+	mu_assert_true (filter_is (anal, "x1,x1,0,-,&,x1,2,*,0,-,&,x0,=", "x0", "0x0,x0,="),
+		"an even multiple cannot intersect the isolated low bit");
+	// An odd multiple has the opposite property: its lowest set bit
+	// remains. Check the actual interpreter on boundary words.
+	const char *odd = "x1,x1,0,-,&,x1,3,*,0,-,&,x0,=";
+	RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, odd, "x0", false, false);
+	mu_assert_true (filtered, "odd multiple result");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 6, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned i;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		r_reg_setv (anal->reg, "x1", values[i]);
+		mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), odd);
+		mu_assert_eq (r_reg_getv (anal->reg, "x0"), values[i] & (0 - values[i]), odd);
+	}
+	r_esil_free (esil);
+	r_strbuf_free (filtered);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1109,6 +1145,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_lifted_words);
 	mu_run_test (test_dfg_mba_bounded_extraction);
 	mu_run_test (test_dfg_mba_word_polynomial);
+	mu_run_test (test_dfg_mba_uniform_recovery);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
