@@ -1506,6 +1506,52 @@ static bool test_dfg_mba_long_projection(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_trace_signext(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	static const struct {
+		const char *suffix, *expected;
+	} cases[] = {
+		{ "0x80,rax,=,8,al,~,rdx,=", "0xffffffffffffff80,rdx,=" },
+		{ "0x80,rax,=,0,al,~,rdx,=", "0x0,rdx,=" },
+		{ "0x80,rax,=,64,rax,~,rdx,=", "0x80,rdx,=" },
+		{ "0x80,rax,=,65,rax,~,rdx,=", "0x80,rdx,=" },
+		// A reference observes the write at consumption, NUM snapshots it.
+		{ "rax,0x80,rax,=,8,SWAP,~,rdx,=", "0xffffffffffffff80,rdx,=" },
+		{ "rax,NUM,0x80,rax,=,8,SWAP,~,rdx,=", "rax,NUM,8,SWAP,~,rdx,=" },
+		{ "0x80,rax,=,8,rbx,~,rdx,=", "8,rbx,~,rdx,=" },
+		{ "0x80,rax,=,8,rbx,=,rbx,al,~,rdx,=", "0xffffffffffffff80,rdx,=" },
+		{ "0x80,rax,=,1,ah,=,16,rax,~,rdx,=", "0x80,rax,=,1,ah,=,16,rax,~,rdx,=" },
+	};
+	int i, j;
+	RStrBuf *expr = r_strbuf_new (NULL);
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		r_strbuf_set (expr, "");
+		for (j = 0; j < 200; j++) {
+			r_strbuf_append (expr, "1,r15,+=,");
+		}
+		r_strbuf_append (expr, cases[i].suffix);
+		mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rdx", cases[i].expected), "precise sign extension and register references");
+	}
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	r_strbuf_set (expr, "");
+	for (j = 0; j < 200; j++) {
+		r_strbuf_append (expr, "1,x29,+=,");
+	}
+	r_strbuf_append (expr, "0x80000000,x1,=,32,w1,~,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "0xffffffff80000000,x0,="), "wide ARM sign extension");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 int main(int argc, char **argv) {
 	mu_run_test (test_filter_regs);
 	mu_run_test (test_lemon_const_folder);
@@ -1528,6 +1574,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_scale_frames);
 	mu_run_test (test_dfg_mba_lane_collision);
 	mu_run_test (test_dfg_mba_long_projection);
+	mu_run_test (test_dfg_mba_trace_signext);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);

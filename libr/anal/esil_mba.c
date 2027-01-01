@@ -88,6 +88,8 @@ typedef struct {
 	bool opaque;
 	bool *try_dfg;
 	ut8 writes[MBA_NODES];
+	ut64 trace_constant;
+	bool trace_known;
 } MbaState;
 
 // Register cache entries and graph nodes are append-only. Only initialized
@@ -3935,7 +3937,7 @@ static inline bool mba_width(char c, bool update) {
 	return c == '1' || c == '2' || c == '4' || c == '8' || (c == '3' && !update);
 }
 
-typedef enum { MBA_DAG, MBA_JOIN, MBA_TRACE } MbaMode;
+typedef enum { MBA_DAG, MBA_JOIN, MBA_TRACE, MBA_TRACE_CONST } MbaMode;
 
 static MbaOperand mba_immediate(MbaState *state, MbaMode mode, ut64 literal) {
 	if (mode == MBA_DAG) {
@@ -4004,11 +4006,74 @@ static inline const char *mba_token_end(const char *start, const char *end) {
 	return comma? comma: end;
 }
 
+// Exact register constants form a sparse, consumption-time environment on
+// the straight-line trace. No algebraic DAG is built for a constant result.
+static MBA_NOINLINE MbaOperand mba_trace_alias_constant(const MbaState *state, const ut64 *values, ut64 known, const MbaReg *reg) {
+	const RRegItem *item = reg->item;
+	if (item->offset % 8 == 0 && item->size % 8 == 0) {
+		ut64 candidates = known & reg->overlaps;
+		while (candidates) {
+			const unsigned i = r_bits_ctz64 (candidates);
+			candidates &= candidates - 1;
+			const RRegItem *src = state->regs[i].item;
+			if (src->offset % 8 == 0 && src->offset <= item->offset
+					&& (ut64)item->offset + item->size <= (ut64)src->offset + src->size) {
+				return (MbaOperand){ .constant = true, .literal = (values[i] >> (item->offset - src->offset)) & r_num_bitmask (item->size) };
+			}
+		}
+	}
+	return (MbaOperand){0};
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE MbaOperand mba_trace_constant(const MbaState *state, const ut64 *values, ut64 known, MbaOperand a) {
+	if (!a.reg) {
+		return a;
+	}
+	// Profile constants have already been materialized by the trace parser.
+	const unsigned i = a.reg - 1;
+	if (known & (1ULL << i)) {
+		return (MbaOperand){ .constant = true, .literal = values[i] };
+	}
+	const MbaReg *reg = &state->regs[i];
+	if (state->low_alias && (known & reg->overlaps)) {
+		return mba_trace_alias_constant (state, values, known, reg);
+	}
+	return (MbaOperand){0};
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE bool mba_trace_binary(char op, MbaOperand a, MbaOperand b, MbaOperand *result) {
+	*result = (MbaOperand){0};
+	if (op == '~') {
+		if (a.constant && !a.literal) {
+			result->constant = true;
+		} else if (a.constant && b.constant) {
+			const ut64 width = a.literal;
+			result->constant = true;
+			if (width >= 64) {
+				result->literal = b.literal;
+			} else {
+				const ut64 sign = 1ULL << (width - 1);
+				result->literal = ((b.literal & r_num_bitmask (width)) ^ sign) - sign;
+			}
+		}
+		return true;
+	}
+	if (a.constant && b.constant) {
+		result->constant = mba_eval (op, a.literal, b.literal, &result->literal);
+		return result->constant;
+	} else if ((op == '*' || op == '&') && ((a.constant && !a.literal) || (b.constant && !b.literal))) {
+		result->constant = true;
+	}
+	return true;
+}
+
 // A skipped arm changes nesting but not the operand stack. Each unknown
 // branch site has one bit of the bounded replay mask.
 static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *target, const char *expr, const char *end, unsigned choices, MbaMode mode) {
 	const bool project = mode != MBA_DAG;
-	const bool linear = mode == MBA_TRACE;
+	const bool linear = mode == MBA_TRACE || mode == MBA_TRACE_CONST;
+	const bool exact = mode == MBA_TRACE_CONST;
+	ut64 values[MBA_REGS] = {0}, known = 0;
 	MbaOperand stack[MBA_STACK];
 	state->trace_limit = state->trace_cap;
 	int depth = 0, level = 0, last_write = 0;
@@ -4018,7 +4083,15 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 	const char *p = expr;
 	while (*p && !state->incomplete) {
 		if (!depth && !scopes[level].skip && (*p == '$' || (*p >= '0' && *p <= '9'))) {
+			const int first = state->nsteps;
 			const char *next = mba_weak (state, p, end, !project);
+			if (exact && known) {
+				int j;
+				for (j = first; j < state->nsteps; j++) {
+					const unsigned dst = state->trace[j].dst;
+					known &= ~(state->regs[dst].overlaps | (1ULL << dst));
+				}
+			}
 			if (mode == MBA_JOIN && next != p) {
 				last_write = state->nsteps;
 			}
@@ -4218,9 +4291,21 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 					stack[depth++] = (MbaOperand){0};
 				}
 			}
+			MbaOperand computed = {0};
+			if (exact && (!compound || known || op == '&' || op == '*')) {
+				const MbaOperand ca = mba_trace_constant (state, values, known, a);
+				if (supported || compound) {
+					const MbaOperand cb = mba_trace_constant (state, values, known, b);
+					mba_trace_binary (op, ca, cb, &computed);
+				} else {
+					computed = ca;
+				}
+			}
 			if (supported) {
 				MbaOperand result = { .value = n };
-				if (a.constant && b.constant) {
+				if (exact) {
+					result = computed;
+				} else if (a.constant && b.constant) {
 					if (linear) {
 						result.constant = mba_eval (op, a.literal, b.literal, &result.literal);
 					} else {
@@ -4246,6 +4331,13 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 				}
 				if (!project) {
 					mba_write (state, &state->regs[dst->word], n, !compound && !a.reg);
+				} else if (exact && (known || computed.constant)) {
+					const ut64 bit = 1ULL << step->dst;
+					known &= ~(dst->overlaps | bit);
+					if (computed.constant && dst->item->type == R_REG_TYPE_GPR && dst->item->offset >= 0) {
+						values[step->dst] = computed.literal & r_num_bitmask (dst->item->size);
+						known |= bit;
+					}
 				}
 			}
 			continue;
@@ -4276,7 +4368,12 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 			step->effect = MBA_UNARY;
 			step->reads = mba_source (*top);
 			ut64 value;
-			if (linear && top->constant) {
+			if (exact) {
+				*top = mba_trace_constant (state, values, known, *top);
+				if (top->constant) {
+					top->literal = !top->literal;
+				}
+			} else if (linear && top->constant) {
 				top->literal = !top->literal;
 			} else if (!project && mba_guard (state, *top, &value)) {
 				*top = (MbaOperand){ .value = mba_literal (state, !value), .constant = true };
@@ -4345,7 +4442,13 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 			step->effect = MBA_OPAQUE;
 			step->reads = mba_source (stack[depth - 1]) | mba_source (stack[depth - 2]);
 			depth--;
-			stack[depth - 1] = (MbaOperand){0};
+			if (exact && (right || (ch == '~' && len == 1))) {
+				const MbaOperand a = mba_trace_constant (state, values, known, stack[depth - 1]);
+				const MbaOperand b = mba_trace_constant (state, values, known, stack[depth]);
+				mba_trace_binary (right? '>': '~', a, b, &stack[depth - 1]);
+			} else {
+				stack[depth - 1] = (MbaOperand){0};
+			}
 			continue;
 		}
 		if (ch == 'N' && r_strs_equals_str (token, "NUM")) {
@@ -4355,6 +4458,9 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 			MbaOperand *top = &stack[depth - 1];
 			step->effect = MBA_UNARY;
 			step->reads = mba_source (*top);
+			if (exact) {
+				*top = mba_trace_constant (state, values, known, *top);
+			}
 			top->value = project? 0: operand_value (state, *top);
 			top->reg = 0;
 			if (!top->constant) {
@@ -4397,6 +4503,11 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 		return 0;
 	}
 	state->complete = !state->incomplete && !depth && !level;
+	if (exact && state->complete && !state->guarded && !state->memory) {
+		const MbaOperand r = mba_trace_constant (state, values, known, (MbaOperand){ .reg = 1 });
+		state->trace_known = r.constant;
+		state->trace_constant = r.literal;
+	}
 	if (project || !state->complete || (!target->written && !state->guarded)) {
 		return 0;
 	}
@@ -4412,6 +4523,9 @@ static MBA_NOINLINE void mba_path_join(MbaState *state, const char *expr, const 
 }
 static MBA_NOINLINE void mba_path_trace(MbaState *state, MbaReg *target, const char *expr, const char *end) {
 	mba_path (state, target, expr, end, 0, MBA_TRACE);
+}
+static MBA_NOINLINE void mba_path_constant(MbaState *state, MbaReg *target, const char *expr, const char *end) {
+	mba_path (state, target, expr, end, 0, MBA_TRACE_CONST);
 }
 
 // A partial overwrite contributes to a wider read without killing the old value.
@@ -7192,7 +7306,22 @@ static RStrBuf *mba_long_project(RReg *regs, const MbaState *original, const cha
 	state.mask = original->mask;
 	MbaReg *target = mba_reg (&state, r_strs_from (reg));
 	if (target) {
-		mba_path_trace (&state, target, expr, expr + length);
+		// Only validated straight-line, non-memory traces take this path.
+		// On an unknown result the original projection still has its tape.
+		if (!memchr (expr, '?', length) && !memchr (expr, '[', length)
+				&& memchr (expr, '~', length) && !memchr (expr, '/', length)
+				&& !memchr (expr, '%', length)) {
+			mba_path_constant (&state, target, expr, expr + length);
+			if (state.trace_known) {
+				free (trace);
+				if (retry) {
+					*retry = false;
+				}
+				return r_strbuf_newf ("0x%" PFMT64x ",%s,=", state.trace_constant, reg);
+			}
+		} else {
+			mba_path_trace (&state, target, expr, expr + length);
+		}
 	}
 	// Before the replay bound, a skipped arm or a symbolic guard may
 	// still yield a smaller DAG. Never displace that solver.
