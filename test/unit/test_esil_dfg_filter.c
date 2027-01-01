@@ -1062,6 +1062,40 @@ static bool test_dfg_mba_uniform_recovery(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_carry_proof(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	const char *expr = "x2,x2,x1,|,x2,x1,|,0,-,x2,x1,|,x1,-1,^,x1,&,-1,^,-1,^,0,-,+,+,0,-,^,x1,0,-,&,0,-,&,x0,=";
+	mu_assert_true (filter_is (anal, expr, "x0", "x2,x1,&,x0,="), "prove a two-word identity across all carry states");
+	// An extra high-bit term vanishes on all four rejection samples.
+	// Only the exhaustive carry proof can reject this near miss.
+	const char *near = "x2,x2,x1,|,x2,x1,|,0,-,x2,x1,|,x1,-1,^,x1,&,-1,^,-1,^,0,-,+,+,0,-,^,x1,0,-,&,0,-,&,x1,x2,&,0x8000000000000000,&,^,x0,=";
+	RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, near, "x0", false, false);
+	mu_assert_true (filtered, "near miss result");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 3, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned i, j;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+			r_reg_setv (anal->reg, "x1", values[i]);
+			r_reg_setv (anal->reg, "x2", values[j]);
+			mu_assert_true (r_esil_parse (esil, near), near);
+			const ut64 expected = r_reg_getv (anal->reg, "x0");
+			mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), near);
+			mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, near);
+		}
+	}
+	r_esil_free (esil);
+	r_strbuf_free (filtered);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1146,6 +1180,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_bounded_extraction);
 	mu_run_test (test_dfg_mba_word_polynomial);
 	mu_run_test (test_dfg_mba_uniform_recovery);
+	mu_run_test (test_dfg_mba_carry_proof);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
