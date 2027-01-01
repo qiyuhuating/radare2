@@ -1156,6 +1156,112 @@ static bool test_dfg_mba_signature_partition(void) {
 	mu_end;
 }
 
+// A sum of weighted Boolean words is cancelled by its complete minterm
+// expansion, rather than by adjacent identical subexpressions.
+static void mba_hybrid_test_tail(RStrBuf *expr) {
+	static const struct {
+		const char *expr;
+		unsigned table;
+	} terms[] = {
+		{ "x1,x2,|", 0xee },
+		{ "x1,x2,^", 0x66 },
+		{ "x1,x3,^,x2,&", 0x48 },
+		{ "x1,x2,|,x3,&,-1,^", 0x1f },
+		{ "x1,x2,&,x3,^", 0x78 },
+		{ "x1,-1,^,x3,&,x2,|", 0xdc },
+		{ "x1,x2,x3,|,-1,^,^", 0xa9 },
+		{ "x1,x2,-1,^,|,x3,&", 0xb0 },
+	};
+	ut64 coef[8] = {0};
+	unsigned i, r;
+	for (i = 0; i < 24; i++) {
+		const unsigned j = i % R_ARRAY_SIZE (terms), w = 7 * i + 3;
+		r_strbuf_appendf (expr, ",%s,%u,*,+", terms[j].expr, w);
+		for (r = 0; r < 8; r++) {
+			coef[r] += ((terms[j].table >> r) & 1)? w: 0;
+		}
+	}
+	for (r = 0; r < 8; r++) {
+		if (!coef[r]) {
+			continue;
+		}
+		unsigned k;
+		for (k = 0; k < 3; k++) {
+			r_strbuf_appendf (expr, ",x%u", k + 1);
+			if (!(r & (1U << k))) {
+				r_strbuf_append (expr, ",-1,^");
+			}
+		}
+		r_strbuf_appendf (expr, ",&,&,0x%"PFMT64x",*,+", (ut64)(0 - coef[r]));
+	}
+}
+
+static bool test_dfg_mba_hybrid_stream(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// (x&y)*(x|y)+(x&~y)*(~x&y) is x*y over the whole word,
+	// including carries. A third input appears after that product.
+	const char *product = "x1,x2,&,x1,x2,|,*,x1,x2,-1,^,&,x1,-1,^,x2,&,*,+,x1,x3,^,3,*,+";
+	RStrBuf *expr = r_strbuf_new (product);
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x1,x3,^,0x3,*,x1,x2,*,+,x0,="), "preserve quadratic products while cancelling long linear components");
+	r_strbuf_set (expr, "x2,x1,x2,^,x1,x2,&,2,*,+,-,x3,^");
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x3,^,x0,="),
+		"recover a bit-local word from uniform affine coefficients before a Boolean operation");
+	// A later fifth input extends the existing quadratic basis; both
+	// its new coefficients and bit-local recovery must be initialized.
+	r_strbuf_set (expr, "x1,x2,&,x1,x2,|,*,x1,x2,-1,^,&,x1,-1,^,x2,&,*,+,x3,x4,^,3,*,+,x5,5,*,+");
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x3,x4,^,0x3,*,x5,0x5,*,+,x1,x2,*,+,x0,="), "extend a live quadratic basis to five inputs");
+	r_strbuf_set (expr, "x1,x2,&,x1,x2,|,*,x1,x2,-1,^,&,x1,-1,^,x2,&,*,+,x3,x4,^,3,*,+,x4,x3,x4,+,-,x5,^,+");
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x3,x4,^,0x3,*,x3,x5,^,+,x1,x2,*,+,x0,="), "recover a Boolean word after a new input extends its basis");
+	// Neither degree three nor an arbitrary one-bit perturbation may be
+	// mistaken for one of the admitted uniform quadratic signatures.
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	static const char *suffix[] = { ",x3,*,x0,=", ",x2,0x8000000000000000,&,+,x0,=" };
+	unsigned i, j, k, t;
+	for (t = 0; t < R_ARRAY_SIZE (suffix); t++) {
+		r_strbuf_set (expr, product);
+		mba_hybrid_test_tail (expr);
+		r_strbuf_append (expr, suffix[t]);
+		RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, r_strbuf_get (expr), "x0", false, false);
+		mu_assert_true (filtered, "unsupported mixed expression result");
+		for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+			for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+				for (k = 0; k < R_ARRAY_SIZE (values); k++) {
+					r_reg_setv (anal->reg, "x1", values[i]);
+					r_reg_setv (anal->reg, "x2", values[j]);
+					r_reg_setv (anal->reg, "x3", values[k]);
+					mu_assert_true (r_esil_parse (esil, r_strbuf_get (expr)), "original mixed expression");
+					const ut64 expected = r_reg_getv (anal->reg, "x0");
+					mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), "filtered mixed expression");
+					mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, "conservative mixed fallback");
+				}
+			}
+		}
+		r_strbuf_free (filtered);
+	}
+	r_esil_free (esil);
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1242,6 +1348,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_uniform_recovery);
 	mu_run_test (test_dfg_mba_carry_proof);
 	mu_run_test (test_dfg_mba_signature_partition);
+	mu_run_test (test_dfg_mba_hybrid_stream);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);

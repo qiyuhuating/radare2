@@ -4625,7 +4625,7 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 // bitwise operations are admitted only on bit-local Boolean values.
 #define MBA_POLY_SIDE 16
 typedef enum {
-	MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY, MBA_STREAM_MASKED, MBA_STREAM_DAG, MBA_STREAM_WORDPOLY
+	MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY, MBA_STREAM_MASKED, MBA_STREAM_DAG, MBA_STREAM_WORDPOLY, MBA_STREAM_HYBRID
 } MbaStreamKind;
 typedef struct {
 	ut64 *rows;
@@ -4735,9 +4735,419 @@ static bool mba_wordpoly_op(MbaStreamValue *a, MbaStreamValue *b, char op, ut64 
 	return true;
 }
 
+// The monomial words W[S] = AND of the inputs in S form an exact
+// uniform-linear basis. Keep their symmetric quadratic products in
+// the whole-word ring, not pointwise Boolean multiplication. The
+// triangular index depends only on S, so newly discovered inputs
+// extend the basis without relabeling existing coefficients.
+#define MBA_HYBRID_INPUTS 5
+#define MBA_HYBRID_WORDS (1U << MBA_HYBRID_INPUTS)
+#define MBA_HYBRID_COEFS (MBA_HYBRID_WORDS * (MBA_HYBRID_WORDS + 1) / 2)
+
+static inline unsigned mba_hybrid_index(unsigned a, unsigned b) {
+	if (a > b) {
+		const unsigned t = a;
+		a = b;
+		b = t;
+	}
+	return b * (b + 1) / 2 + a;
+}
+
+static void mba_hybrid_form(MbaStreamValue *v, unsigned nin, ut64 mask) {
+	const unsigned rows = 1U << nin;
+	const unsigned count = mba_hybrid_index (rows - 1, rows - 1) + 1;
+	if (v->kind == MBA_STREAM_HYBRID) {
+		const unsigned prev = (1U << v->arity) - 1;
+		const unsigned used = mba_hybrid_index (prev, prev) + 1;
+		if (used < count) {
+			memset (v->rows + used, 0, (count - used) * sizeof (ut64));
+			v->arity = nin;
+		}
+		return;
+	}
+	const ut64 scalar = v->rows[0];
+	memset (v->rows, 0, count * sizeof (ut64));
+	v->arity = nin;
+	v->degree[0] = v->kind == MBA_STREAM_BOOL? 1: 0;
+	if (v->kind == MBA_STREAM_BOOL) {
+		ut64 d[MBA_HYBRID_WORDS];
+		unsigned i, r;
+		for (r = 0; r < rows; r++) {
+			d[r] = (scalar >> r) & 1;
+		}
+		for (i = 1; i < rows; i *= 2) {
+			for (r = 0; r < rows; r++) {
+				if (r & i) {
+					d[r] -= d[r ^ i];
+				}
+			}
+		}
+		v->rows[0] = (0 - d[0]) & mask;
+		for (r = 1; r < rows; r++) {
+			v->rows[mba_hybrid_index (0, r)] = d[r] & mask;
+		}
+	} else {
+		v->rows[0] = scalar;
+	}
+	v->kind = MBA_STREAM_HYBRID;
+}
+
+// The degree tag is an upper bound. Recheck it only before multiplying
+// two nonscalar operands; addition may have cancelled the highest terms.
+static unsigned mba_hybrid_degree(MbaStreamValue *v, unsigned words) {
+	unsigned i, j;
+	if (v->degree[0] == 2) {
+		for (j = 1; j < words; j++) {
+			for (i = 1; i <= j; i++) {
+				if (v->rows[mba_hybrid_index (i, j)]) {
+					return 2;
+				}
+			}
+		}
+	}
+	for (i = 1; i < words; i++) {
+		if (v->rows[mba_hybrid_index (0, i)]) {
+			return v->degree[0] = 1;
+		}
+	}
+	return v->degree[0] = 0;
+}
+
+static bool mba_hybrid_op(MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin, ut64 mask, int *budget) {
+	const unsigned words = 1U << nin, count = mba_hybrid_index (words - 1, words - 1) + 1;
+	mba_hybrid_form (a, nin, mask);
+	mba_hybrid_form (b, nin, mask);
+	unsigned i;
+	if (op != '*') {
+		// The common operation adds a linear term to a quadratic partial
+		// sum. Its quadratic coefficients need not be touched at all.
+		const bool linear_only = (a->degree[0] < 2 && b->degree[0] < 2)
+			|| (op == '+' && a->degree[0] == 2 && b->degree[0] < 2);
+		if ((*budget -= linear_only? words: count) < 0) {
+			return false;
+		}
+		if (linear_only) {
+			for (i = 0; i < words; i++) {
+				const unsigned k = mba_hybrid_index (0, i);
+				a->rows[k] = (b->rows[k] + (op == '+'? a->rows[k]: 0 - a->rows[k])) & mask;
+			}
+		} else {
+			for (i = 0; i < count; i++) {
+				a->rows[i] = (b->rows[i] + (op == '+'? a->rows[i]: 0 - a->rows[i])) & mask;
+			}
+		}
+		a->degree[0] = R_MAX (a->degree[0], b->degree[0]);
+		return true;
+	}
+	// Literal multiplication is vastly more frequent than general
+	// polynomial multiplication. Do not scan all quadratic slots.
+	if (a->degree[0] && b->degree[0]) {
+		mba_hybrid_degree (a, words);
+		mba_hybrid_degree (b, words);
+	}
+	if (!a->degree[0] || !b->degree[0]) {
+		MbaStreamValue *v = !a->degree[0]? b: a;
+		const ut64 k = !a->degree[0]? a->rows[0]: b->rows[0];
+		if ((*budget -= v->degree[0] < 2? words: count) < 0) {
+			return false;
+		}
+		if (!k) {
+			memset (a->rows, 0, count * sizeof (ut64));
+			a->degree[0] = 0;
+			return true;
+		}
+		if (v->degree[0] < 2) {
+			for (i = 0; i < words; i++) {
+				const unsigned t = mba_hybrid_index (0, i);
+				a->rows[t] = (k * v->rows[t]) & mask;
+			}
+		} else {
+			for (i = 0; i < count; i++) {
+				a->rows[i] = (k * v->rows[i]) & mask;
+			}
+		}
+		a->degree[0] = v->degree[0];
+		return true;
+	}
+	if (a->degree[0] == 2 || b->degree[0] == 2) {
+		return false;
+	}
+	ut64 out[MBA_HYBRID_COEFS] = {0};
+	unsigned j;
+	for (i = 0; i < words; i++) {
+		const ut64 x = a->rows[mba_hybrid_index (0, i)];
+		if (!x) {
+			continue;
+		}
+		for (j = 0; j < words; j++) {
+			const ut64 y = b->rows[mba_hybrid_index (0, j)];
+			if (y) {
+				if (--*budget < 0) {
+					return false;
+				}
+				out[mba_hybrid_index (i, j)] += x * y;
+			}
+		}
+	}
+	for (i = 0; i < count; i++) {
+		a->rows[i] = out[i] & mask;
+	}
+	a->degree[0] = 2;
+	return true;
+}
+
+static bool mba_hybrid_boolean(MbaStreamValue *v, unsigned nin, ut64 mask) {
+	if (v->kind != MBA_STREAM_HYBRID) {
+		return false;
+	}
+	mba_hybrid_form (v, nin, mask);
+	const unsigned rows = 1U << nin;
+	ut64 d[MBA_HYBRID_WORDS];
+	d[0] = v->rows[0];
+	unsigned i, j;
+	for (j = 1; j < rows; j++) {
+		d[j] = 0 - v->rows[mba_hybrid_index (0, j)];
+		for (i = 1; i <= j; i++) {
+			if (v->rows[mba_hybrid_index (i, j)]) {
+				return false;
+			}
+		}
+	}
+	for (i = 1; i < rows; i *= 2) {
+		for (j = 0; j < rows; j++) {
+			if (j & i) {
+				d[j] += d[j ^ i];
+			}
+		}
+	}
+	ut64 table = 0;
+	for (j = 0; j < rows; j++) {
+		const ut64 c = d[j] & mask;
+		if (c && c != mask) {
+			return false;
+		}
+		table |= (ut64)!!c << j;
+	}
+	for (i = rows; i < 64; i *= 2) {
+		table |= table << i;
+	}
+	v->rows[0] = table;
+	v->kind = MBA_STREAM_BOOL;
+	return true;
+}
+
+// Combine equal modular weights before multiplying. In particular a
+// negative non-unit coefficient needs only one multiplication, not a
+// positive multiplication followed by a separate negation.
+static ut16 mba_grouped_extract(MbaAlgebra *alg, const MbaForm *p, ut16 best) {
+	if (alg->failed || !best || alg->nodes[best].cost < 2 || p->count > 32) {
+		return best;
+	}
+	MbaAlgebra trial = *alg;
+	ut32 visited = 0;
+	ut16 sums[2] = {0};
+	unsigned i;
+	for (i = 0; i < p->count; i++) {
+		if (visited & (1U << i)) {
+			continue;
+		}
+		const MbaTerm t = alg->terms[p->first + i];
+		const ut64 c = t.coefficient;
+		ut16 group = mba_word_term (&trial, t);
+		unsigned j;
+		for (j = i + 1; j < p->count; j++) {
+			const MbaTerm u = alg->terms[p->first + j];
+			if (u.coefficient == c) {
+				visited |= 1U << j;
+				group = mba_intern (&trial, '+', group, mba_word_term (&trial, u), 0);
+			}
+		}
+		const bool neg = c == alg->mask;
+		if (c != 1 && !neg) {
+			group = mba_intern (&trial, '*', group, mba_number (&trial, c), 0);
+		}
+		sums[neg] = sums[neg]? mba_intern (&trial, '+', sums[neg], group, 0): group;
+	}
+	if (p->constant) {
+		const ut16 c = mba_number (&trial, p->constant);
+		sums[0] = sums[0]? mba_intern (&trial, '+', sums[0], c, 0): c;
+	}
+	ut16 id = sums[0]? sums[0]: mba_number (&trial, 0);
+	if (sums[1]) {
+		id = mba_intern (&trial, '-', sums[1], id, 0);
+	}
+	if (id && !trial.failed && trial.nodes[id].cost < alg->nodes[best].cost) {
+		*alg = trial;
+		return id;
+	}
+	return best;
+}
+
+static ut16 mba_hybrid_linear_emit(MbaAlgebra *alg, const ut64 *coef, MbaReg *const *inputs, unsigned nin) {
+	MbaAlgebra linear;
+	MbaTerm terms[MBA_TERMS];
+	mba_alg_init (&linear, terms, alg->mask, MBA_PRODUCTS, false);
+	unsigned i;
+	for (i = 0; i < nin; i++) {
+		linear.atoms[linear.natoms++] = linear.nnodes;
+		linear.nodes[linear.nnodes++] = (MbaNode){ .op = 'i', .input = inputs[i]->item->name };
+	}
+	MbaForm p = { .constant = coef[0] };
+	for (i = 1; i < (1U << nin); i++) {
+		mba_accumulate (&linear, &p, (MbaTerm){ i, alg->mask, coef[i] });
+	}
+	ut16 id = mba_extract (&linear, &p, 0);
+	if (!id || linear.failed) {
+		return 0;
+	}
+	id = mba_affine_pair (&linear, &p, id);
+	id = mba_grouped_extract (&linear, &p, id);
+	id = mba_uniform_extract (&linear, &p, id);
+	ut16 map[MBA_NODES] = {0};
+	return mba_signature_import (alg, &linear, id, map);
+}
+
+static ut16 mba_hybrid_quadratic_emit(MbaAlgebra *alg, const ut64 *coef, unsigned rows, ut16 sum) {
+	unsigned i, j;
+	for (j = 1; j < rows; j++) {
+		for (i = 1; i <= j; i++) {
+			const ut64 c = coef[mba_hybrid_index (i, j)];
+			if (!c) {
+				continue;
+			}
+			const ut16 a = mba_word_term (alg, (MbaTerm){ i, alg->mask, 1 });
+			const ut16 b = mba_word_term (alg, (MbaTerm){ j, alg->mask, 1 });
+			ut16 term = mba_intern (alg, '*', a, b, 0);
+			if (c != 1) {
+				term = mba_intern (alg, '*', term, mba_number (alg, c), 0);
+			}
+			sum = sum? mba_intern (alg, '+', sum, term, 0): term;
+		}
+	}
+	return alg->failed? 0: sum;
+}
+
+// Interpret the symmetric quadratic coefficients as weighted edges
+// between monomial words. A shared vertex factors out of its incident
+// terms; re-synthesis of the remaining linear form may reduce it again.
+static ut16 mba_hybrid_factor(MbaAlgebra *alg, const ut64 *coef, unsigned nin,
+		MbaReg *const *inputs, ut16 sum) {
+	const unsigned rows = 1U << nin, count = mba_hybrid_index (rows - 1, rows - 1) + 1;
+	ut64 rest[MBA_HYBRID_COEFS];
+	memcpy (rest, coef, count * sizeof (ut64));
+	for (;;) {
+		unsigned degrees[MBA_HYBRID_WORDS] = {0}, i, j;
+		for (j = 1; j < rows; j++) {
+			for (i = 1; i <= j; i++) {
+				if (rest[mba_hybrid_index (i, j)]) {
+					degrees[i]++;
+					degrees[j] += i != j;
+				}
+			}
+		}
+		unsigned best = 0, score = 0;
+		for (i = 1; i < rows; i++) {
+			if (degrees[i] >= 2) {
+				const unsigned saving = (degrees[i] - 1) * r_bits_popcount32 (i);
+				if (saving > score) {
+					best = i;
+					score = saving;
+				}
+			}
+		}
+		if (!best) {
+			break;
+		}
+		ut64 terms[MBA_HYBRID_WORDS] = {0};
+		for (j = 1; j < rows; j++) {
+			const unsigned k = mba_hybrid_index (best, j);
+			terms[j] = rest[k];
+			rest[k] = 0;
+		}
+		const ut16 inner = mba_hybrid_linear_emit (alg, terms, inputs, nin);
+		const ut16 word = mba_word_term (alg, (MbaTerm){ best, alg->mask, 1 });
+		if (!inner || !word || alg->failed) {
+			return 0;
+		}
+		const ut16 term = mba_intern (alg, '*', word, inner, 0);
+		sum = sum? mba_intern (alg, '+', sum, term, 0): term;
+	}
+	return mba_hybrid_quadratic_emit (alg, rest, rows, sum);
+}
+
+static ut16 mba_hybrid_extract(MbaAlgebra *alg, MbaStreamValue *v, MbaReg *const *inputs, unsigned nin) {
+	mba_hybrid_form (v, nin, alg->mask);
+	unsigned i, j;
+	for (i = 0; i < nin; i++) {
+		alg->atoms[alg->natoms++] = alg->nnodes;
+		alg->nodes[alg->nnodes++] = (MbaNode){ .op = 'i', .input = inputs[i]->item->name };
+	}
+	const unsigned rows = 1U << nin;
+	ut64 coef[MBA_HYBRID_WORDS];
+	for (i = 0; i < rows; i++) {
+		coef[i] = v->rows[mba_hybrid_index (0, i)];
+	}
+	const ut16 id = mba_hybrid_linear_emit (alg, coef, inputs, nin);
+	if (!id || alg->failed) {
+		return 0;
+	}
+	const MbaNode *n = &alg->nodes[id];
+	const ut16 sum = n->op == 'n' && !n->literal? 0: id;
+	unsigned degree[MBA_HYBRID_WORDS] = {0};
+	bool shared = false;
+	for (j = 1; j < rows; j++) {
+		for (i = 1; i <= j; i++) {
+			if (v->rows[mba_hybrid_index (i, j)]) {
+				shared |= degree[i]++ != 0;
+				if (i != j) {
+					shared |= degree[j]++ != 0;
+				}
+			}
+		}
+	}
+	if (shared) {
+		MbaAlgebra trial = *alg;
+		const ut16 factored = mba_hybrid_factor (&trial, v->rows, nin, inputs, sum);
+		const ut16 raw = mba_hybrid_quadratic_emit (alg, v->rows, rows, sum);
+		if (factored && !trial.failed && (!raw || alg->failed || trial.nodes[factored].cost < alg->nodes[raw].cost)) {
+			mba_select_graph (alg, &trial, factored);
+			return factored;
+		}
+		return raw;
+	}
+	const ut16 raw = mba_hybrid_quadratic_emit (alg, v->rows, rows, sum);
+	return raw? raw: alg->failed? 0: mba_number (alg, 0);
+}
+
 static ut64 mba_stream_row(const MbaStreamValue *v, unsigned row, ut64 scalar) {
 	return v->kind == MBA_STREAM_LINEAR? v->rows[row & ((1U << v->arity) - 1)]
 		: v->kind == MBA_STREAM_BOOL? 0 - ((scalar >> row) & 1): scalar;
+}
+
+// A proved uniform affine signature may be bit-local even after
+// arithmetic cancellation. Every complete Boolean column must be
+// exactly zero or all ones in the observed modular word.
+static bool mba_linear_boolean(MbaStreamValue *v, ut64 mask) {
+	if (v->kind != MBA_STREAM_LINEAR) {
+		return false;
+	}
+	unsigned rows = 1U << v->arity;
+	ut64 table = 0;
+	unsigned r;
+	for (r = 0; r < rows; r++) {
+		const ut64 c = v->rows[r] & mask;
+		if (c && c != mask) {
+			return false;
+		}
+		table |= (ut64)!!c << r;
+	}
+	while (rows < 64) {
+		table |= table << rows;
+		rows *= 2;
+	}
+	v->rows[0] = table;
+	v->kind = MBA_STREAM_BOOL;
+	return true;
 }
 
 // Materialize an operand once per arithmetic operation. The hot loops
@@ -5701,13 +6111,14 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	const bool semi = mode == MBA_STREAM_MASKED;
 	const bool dag = mode == MBA_STREAM_DAG;
 	const bool wordpoly = mode == MBA_STREAM_WORDPOLY;
-	bool masked = false;
+	const bool hybrid = mode == MBA_STREAM_HYBRID;
+	bool masked = false, recovered = false;
 	MbaReg *inputs[MBA_PACKED_INPUTS];
 	static const ut64 columns[] = {
 		0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
 		0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL
 	};
-	int depth = 0, nin = 0, ops = 0, steps = 0, budget = semi? MBA_SEMI_BUDGET: 65536;
+	int depth = 0, nin = 0, ops = 0, steps = 0, budget = semi? MBA_SEMI_BUDGET: hybrid? 262144: 65536;
 	RStrs input = r_strs_from (expr);
 	while (!r_strs_empty (input)) {
 		if (++steps > (semi? 32768: 8192)) {
@@ -5739,7 +6150,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			int j;
 			for (j = 0; j < nin && inputs[j] != slot; j++) {}
 			if (j == nin) {
-				if (nin == ((polynomial || wordpoly)? 2: semi? MBA_SEMI_VARS: MBA_PACKED_INPUTS)) {
+				if (nin == ((polynomial || wordpoly)? 2: semi? MBA_SEMI_VARS: hybrid? MBA_HYBRID_INPUTS: MBA_PACKED_INPUTS)) {
 					return NULL;
 				}
 				inputs[nin++] = slot;
@@ -5818,19 +6229,36 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			continue;
 		}
 		if (ch == '&' || ch == '|' || ch == '^') {
+			if (hybrid) {
+				mba_hybrid_boolean (a, nin, state->mask);
+				mba_hybrid_boolean (b, nin, state->mask);
+			}
+			if (a->kind == MBA_STREAM_LINEAR) {
+				recovered |= mba_linear_boolean (a, state->mask);
+			}
+			if (b->kind == MBA_STREAM_LINEAR) {
+				recovered |= mba_linear_boolean (b, state->mask);
+			}
 			if (retry && (a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR)) {
 				*retry = MBA_STREAM_DAG;
 			}
 			if (polynomial || a->kind == MBA_STREAM_WORDPOLY || b->kind == MBA_STREAM_WORDPOLY
+					|| a->kind == MBA_STREAM_HYBRID || b->kind == MBA_STREAM_HYBRID
 					|| a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR
 					|| (a->kind == MBA_STREAM_CONST && x && x != state->mask)
 					|| (b->kind == MBA_STREAM_CONST && y && y != state->mask)) {
 				return NULL;
 			}
-			const ut64 lhs = a->kind == MBA_STREAM_BOOL? x: x? UT64_MAX: 0;
-			const ut64 rhs = b->kind == MBA_STREAM_BOOL? y: y? UT64_MAX: 0;
+			const ut64 lhs = a->kind == MBA_STREAM_BOOL? a->rows[0]: x? UT64_MAX: 0;
+			const ut64 rhs = b->kind == MBA_STREAM_BOOL? b->rows[0]: y? UT64_MAX: 0;
 			mba_eval (ch, lhs, rhs, &a->rows[0]);
 			a->kind = MBA_STREAM_BOOL;
+			continue;
+		}
+		if (hybrid) {
+			if (!mba_hybrid_op (a, b, ch, nin, state->mask, &budget)) {
+				return NULL;
+			}
 			continue;
 		}
 		if (wordpoly) {
@@ -5847,7 +6275,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		}
 		if (ch == '*' && a->kind != MBA_STREAM_CONST && b->kind != MBA_STREAM_CONST) {
 			if (retry) {
-				*retry = nin <= 2? MBA_STREAM_WORDPOLY: MBA_STREAM_DAG;
+				*retry = nin <= 2? MBA_STREAM_WORDPOLY: MBA_STREAM_HYBRID;
 			}
 			return NULL;
 		}
@@ -5868,6 +6296,19 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		bool live[MBA_NODES];
 		memset (live, 1, scratch.nnodes * sizeof (bool));
 		return mba_solve (&scratch, live, stack[0].rows[0], nin, R_MIN (ops, UT8_MAX), false, reg, false, masked);
+	}
+	if (hybrid) {
+		ut16 id = mba_hybrid_extract (&alg, &stack[0], inputs, nin);
+		if (!id || alg.failed || alg.nodes[id].cost >= ops || alg.nodes[id].cost == UT8_MAX) {
+			return NULL;
+		}
+		id = mba_finish_root (&alg, id);
+		RStrBuf *out = r_strbuf_new (NULL);
+		if (out && mba_emit (alg.nodes, id, out, reg, false)) {
+			return out;
+		}
+		r_strbuf_free (out);
+		return NULL;
 	}
 	ut64 coef[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
 	const unsigned rows = 1U << nin;
@@ -5968,6 +6409,10 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	}
 	ut16 id = semi? mba_semi_extract (&alg, &stack[0], nin, target->size): mba_extract (&alg, &p, 0);
 	if (!polynomial && !semi && !wordpoly && id && !alg.failed) {
+		if (recovered) {
+			id = mba_affine_pair (&alg, &p, id);
+			id = mba_grouped_extract (&alg, &p, id);
+		}
 		id = mba_uniform_extract (&alg, &p, id);
 	}
 	if (wordpoly && nin == 2 && !alg.failed) {
@@ -6015,7 +6460,8 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 		return NULL;
 	}
 	const int capacity = polynomial || (semi && strlen (expr) >= 1024)? 128: 64;
-	const unsigned rows = mode == MBA_STREAM_WORDPOLY? MBA_WORDPOLY_COEFS:
+	const unsigned rows = mode == MBA_STREAM_HYBRID? MBA_HYBRID_COEFS:
+		mode == MBA_STREAM_WORDPOLY? MBA_WORDPOLY_COEFS:
 		polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
 		semi? 1 + ((1U << MBA_SEMI_VARS) - 1) * target->size:
 		mode == MBA_STREAM_DAG? 1: 1U << MBA_PACKED_INPUTS;
@@ -6047,7 +6493,14 @@ static RStrBuf *mba_stream(const MbaState *state, const RRegItem *target, const 
 	if (out || polynomial) {
 		return out;
 	}
-	return retry == MBA_STREAM_DAG? NULL: mba_stream_mode (state, target, expr, reg, retry, NULL);
+	if (retry == MBA_STREAM_DAG) {
+		return NULL;
+	}
+	out = mba_stream_mode (state, target, expr, reg, retry, NULL);
+	if (!out && retry == MBA_STREAM_WORDPOLY && strlen (expr) >= 512) {
+		out = mba_stream_mode (state, target, expr, reg, MBA_STREAM_HYBRID, NULL);
+	}
+	return out;
 }
 
 static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, bool allow_projection, bool *try_dfg);
