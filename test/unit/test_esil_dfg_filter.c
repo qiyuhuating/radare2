@@ -700,8 +700,8 @@ static bool test_dfg_live_stack(void) {
 		{ "rbx,rcx,rdx,ROT,SWAP,rsi,=,-,rax,=", "rbx,rcx,SWAP,-,rax,=" },
 		{ "rcx,rbx,>>,rdi,^,rdi,^,rax,=", "rcx,rbx,LSR,rax,=" },
 		{ "64,rbx,>>,rdi,^,rdi,^,rax,=", "0x0,rax,=" },
-		{ "7,rbx,=,rbx,NUM,1,rbx,=,rbx,-,rax,=", NULL },
-		{ "7,rbx,=,rbx,1,rbx,=,rbx,-,rax,=", "rbx,1,rbx,=,rbx,-,rax,=" },
+		{ "7,rbx,=,rbx,NUM,1,rbx,=,rbx,-,rax,=", "0xfffffffffffffffa,rax,=" },
+		{ "7,rbx,=,rbx,1,rbx,=,rbx,-,rax,=", "0x0,rax,=" },
 		{ "7,rbx,=,0,rbx,==,$z,rax,=", NULL },
 		// A select can leave a register name on the stack. Only NUM freezes its value.
 		{ "9,rbx,=,7,rdx,=,rcx,?{,rbx,}{,rdx,},3,rbx,=,rax,=,5,rsi,=", "7,rdx,=,rcx,?{,rbx,}{,rdx,},3,rbx,=,rax,=" },
@@ -1611,6 +1611,39 @@ static bool test_dfg_mba_signext_demand(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_live_bitmap(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	// The retained run crosses bitmap word boundaries; a sparse dead
+	// prefix and suffix cannot appear in the result.
+	RStrBuf *expr = r_strbuf_new ("");
+	RStrBuf *live = r_strbuf_new ("");
+	int i;
+	for (i = 0; i < 22; i++) {
+		r_strbuf_append (expr, "1,rdx,=,");
+	}
+	for (i = 0; i < 28; i++) {
+		if (i) {
+			r_strbuf_append (live, ",");
+		}
+		r_strbuf_append (live, "1,rax,ASR,rax,=");
+	}
+	r_strbuf_append (expr, r_strbuf_get (live));
+	r_strbuf_append (expr, ",2,rdx,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rax", r_strbuf_get (live)),
+		"retained bitmap run across several words");
+	mu_assert_true (filter_is (anal, "7,rax,=,3,rax,+,rax,=", "rax", "0xa,rax,="),
+		"a single explicit folded operation proves the target constant");
+	r_strbuf_free (expr);
+	r_strbuf_free (live);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 int main(int argc, char **argv) {
 	mu_run_test (test_filter_regs);
 	mu_run_test (test_lemon_const_folder);
@@ -1635,6 +1668,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_trace_signext);
 	mu_run_test (test_dfg_mba_signext_demand);
+	mu_run_test (test_dfg_mba_live_bitmap);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);

@@ -55,7 +55,6 @@ typedef struct {
 	ut64 reads;
 	ut32 length;
 	ut8 effect, dst, preserved;
-	bool keep;
 } MbaStep;
 
 typedef struct {
@@ -3729,13 +3728,18 @@ static RStrBuf *mba_slice(MbaState *state, ut16 root, const char *reg) {
 	if (!root) {
 		return NULL;
 	}
-	if (R_UNLIKELY (state->nodes[root].op == 'n' && state->trace_known && !state->guarded && !state->memory)) {
+	// A folded explicit operation already proves the complete target word.
+	// Do not send a constant cone back through the general algebra solver.
+	if (R_UNLIKELY (state->nodes[root].op == 'n' && !state->guarded && !state->memory
+			&& (state->trace_known || (!state->opaque && state->nodes[root].a
+				&& !(state->writes[root] & MBA_IMPLICIT))))) {
 		return r_strbuf_newf ("0x%" PFMT64x ",%s,=", state->nodes[root].literal & state->mask, reg);
 	}
 	bool live[MBA_NODES] = {0};
 	int i, ops = 0, inputs = 0;
 	int path_ops[MBA_PATHS] = {0};
 	int path = state->npaths - 1;
+	const bool single = path == 0;
 	bool temporary = false, masked = false;
 	live[root] = true;
 	for (i = root; i > 0; i--) {
@@ -3751,18 +3755,24 @@ static RStrBuf *mba_slice(MbaState *state, ut16 root, const char *reg) {
 						|| (b->op == 'n' && (b->literal & state->mask) && (b->literal & state->mask) != state->mask);
 				}
 				temporary |= i != root && (state->writes[i] & MBA_TEMPORARY);
-				while (path > 0 && i < state->ends[path - 1]) {
-					path--;
-				}
-				if (i < state->ends[state->npaths - 1] && !(state->writes[i] & MBA_IMPLICIT)) {
-					path_ops[path]++;
+				if (single) {
+					ops += !(state->writes[i] & MBA_IMPLICIT);
+				} else {
+					while (path > 0 && i < state->ends[path - 1]) {
+						path--;
+					}
+					if (i < state->ends[state->npaths - 1] && !(state->writes[i] & MBA_IMPLICIT)) {
+						path_ops[path]++;
+					}
 				}
 			}
 		}
 	}
 	// Only leaf nodes are shared. Do not charge the proof or sum both arms.
-	for (i = 0; i < state->npaths; i++) {
-		ops = R_MAX (ops, path_ops[i]);
+	if (!single) {
+		for (i = 0; i < state->npaths; i++) {
+			ops = R_MAX (ops, path_ops[i]);
+		}
 	}
 	RStrBuf *out = NULL;
 	if (ops >= 2 || state->guarded) {
@@ -4797,10 +4807,12 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 		bool flags, memory;
 	} Demand;
 	struct {
-		MbaStep *end, *other;
+		int end, other;
 		Demand demand;
 		ut32 stack;
 	} joins[MBA_BRANCH_BITS];
+	ut64 kept[MBA_PROJECT_STEPS / 64];
+	memset (kept, 0, ((state->nsteps + 63) >> 6) * sizeof (*kept));
 	int level = 0;
 	Demand live = { .regs = 1 }; // The requested register is always slot zero.
 	ut32 stack = 0;
@@ -4809,17 +4821,18 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 		MbaStep *step = &state->trace[i];
 		const bool top = stack & 1;
 		const unsigned pair = stack & 3;
+		bool keep = false;
 		switch (step->effect) {
 		case MBA_VALUE:
-			step->keep = top;
+			keep = top;
 			stack >>= 1;
 			break;
 		case MBA_END:
 			if (level == MBA_BRANCH_BITS || stack > 1) {
 				return r_strbuf_new (expr);
 			}
-			joins[level].end = step;
-			joins[level].other = NULL;
+			joins[level].end = i;
+			joins[level].other = -1;
 			joins[level].demand = live;
 			joins[level++].stack = stack;
 			break;
@@ -4829,7 +4842,7 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 			}
 			// Analyze each arm from the same outgoing demand.
 			const int j = level - 1;
-			joins[j].other = step;
+			joins[j].other = i;
 			stack = joins[j].stack;
 			const Demand other = live;
 			live = joins[j].demand;
@@ -4844,22 +4857,24 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 			live.regs |= joins[level].demand.regs;
 			live.flags |= joins[level].demand.flags;
 			live.memory |= joins[level].demand.memory;
-			step->keep = joins[level].end->keep;
-			if (joins[level].other) {
-				joins[level].other->keep = step->keep;
+			const unsigned end = joins[level].end;
+			keep = (kept[end >> 6] >> (end & 63)) & 1;
+			if (keep && joins[level].other >= 0) {
+				const unsigned j = joins[level].other;
+				kept[j >> 6] |= 1ULL << (j & 63);
 			}
-			stack = step->keep;
+			stack = keep;
 			break;
 		case MBA_POP:
 			stack <<= 1;
 			break;
 		case MBA_CMP:
-			step->keep = live.flags;
+			keep = live.flags;
 			stack = (stack << 2) | (live.flags? 3: 0);
 			live.flags = false;
 			break;
 		case MBA_FLAG:
-			step->keep = top;
+			keep = top;
 			state->live_opaque |= top;
 			live.flags |= top;
 			if (step->token[1] == 'z' || step->token[1] == 'p') {
@@ -4867,23 +4882,23 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 			}
 			break;
 		case MBA_DUP:
-			step->keep = pair == 3;
+			keep = pair == 3;
 			stack = ((stack >> 2) << 1) | !!pair;
 			break;
 		case MBA_SWAP:
-			step->keep = pair == 3;
+			keep = pair == 3;
 			stack = (stack & ~3U) | (pair >> 1) | (top << 1);
 			break;
 		case MBA_ROT:
-			step->keep = top && (stack & 6);
-			if (step->keep && (stack & 7) != 7) {
+			keep = top && (stack & 6);
+			if (keep && (stack & 7) != 7) {
 				step->token = "SWAP";
 				step->length = 4;
 			}
 			stack = (stack & ~7U) | ((stack & 6) >> 1) | (top << 2);
 			break;
 		case MBA_LONG:
-			step->keep = pair != 0;
+			keep = pair != 0;
 			if (pair == 1) {
 				step->token = "*";
 				step->length = 1;
@@ -4895,26 +4910,26 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 			break;
 		case MBA_WEAK:
 		case MBA_WEAK_FLAG:
-			step->keep = mba_needed (state, &live.regs, step);
-			if (step->keep && step->effect == MBA_WEAK_FLAG) {
+			keep = mba_needed (state, &live.regs, step);
+			if (keep && step->effect == MBA_WEAK_FLAG) {
 				state->live_opaque = live.flags = true;
 			}
 			break;
 		case MBA_ASSIGN:
-			step->keep = mba_needed (state, &live.regs, step);
+			keep = mba_needed (state, &live.regs, step);
 			if (live.flags && *step->token != ':') {
 				// Strong writes supply old, cur and lastsz. Weak writes do not.
 				live.regs |= 1ULL << step->dst;
-				step->keep = true;
+				keep = true;
 				live.flags = false;
 			}
-			stack = (stack << 2) | (step->keep? 3: 0);
+			stack = (stack << 2) | (keep? 3: 0);
 			break;
 		case MBA_STORE:
 			if (live.flags) {
 				return r_strbuf_new (expr);
 			}
-			step->keep = live.memory;
+			keep = live.memory;
 			stack = (stack << 2) | (live.memory? 3: 0);
 			break;
 		case MBA_OPAQUE:
@@ -4925,23 +4940,25 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 				return r_strbuf_new (expr);
 			}
 			stack = ((stack >> 1) << 2) | (top? 3: 0);
-			step->keep = top;
+			keep = top;
 			break;
 		case MBA_LOAD:
 			if (live.flags) {
 				return r_strbuf_new (expr);
 			}
 			live.memory |= top;
-			step->keep = top;
+			keep = top;
 			break;
 		case MBA_UNARY:
-			step->keep = top;
+			keep = top;
 			break;
 		}
-		if (step->keep) {
+		if (keep) {
+			kept[i >> 6] |= 1ULL << (i & 63);
 			live.regs |= step->reads;
 			if (level) {
-				joins[level - 1].end->keep = true;
+				const unsigned j = joins[level - 1].end;
+				kept[j >> 6] |= 1ULL << (j & 63);
 			}
 		}
 	}
@@ -4957,16 +4974,34 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 	emit.out = out;
 	emit.used = 0;
 	bool nonempty = false;
-	for (i = 0; i < state->nsteps; i++) {
-		const MbaStep *step = &state->trace[i];
-		if (!step->keep) {
+	const bool contiguous = !state->guarded && !state->stack_order;
+	for (i = 0; i < state->nsteps;) {
+		const unsigned word = (unsigned)i >> 6;
+		const ut64 livebits = kept[word] & (UT64_MAX << (i & 63));
+		if (!livebits) {
+			i = (word + 1) * 64;
 			continue;
 		}
-		// Adjacent surviving tokens already have their separators in the input.
+		i = word * 64 + r_bits_ctz64 (livebits);
+		const MbaStep *step = &state->trace[i];
 		RStrs span = r_strs_new (step->token, step->token + step->length);
-		while (i + 1 < state->nsteps && state->trace[i + 1].keep
-				&& *span.b == ',' && span.b + 1 == state->trace[i + 1].token) {
-			span.b += 1 + state->trace[++i].length;
+		if (contiguous) {
+			// A complete straight-line trace without stack rewrites has
+			// exactly the original token spans. Skip a whole live run.
+			unsigned w = word;
+			ut64 dead = ~kept[w] & (UT64_MAX << (i & 63));
+			while (!dead && (w + 1) * 64 < state->nsteps) {
+				dead = ~kept[++w];
+			}
+			i = dead? R_MIN (state->nsteps, w * 64 + r_bits_ctz64 (dead)): state->nsteps;
+			const MbaStep *last = &state->trace[i - 1];
+			span.b = last->token + last->length;
+		} else {
+			i++;
+			while (i < state->nsteps && (kept[i >> 6] & (1ULL << (i & 63)))
+					&& *span.b == ',' && span.b + 1 == state->trace[i].token) {
+				span.b += 1 + state->trace[i++].length;
+			}
 		}
 		if (!nonempty && !*span.b) {
 			if (!r_strbuf_append_n (out, span.a, r_strs_len (span))) {
