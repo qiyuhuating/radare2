@@ -912,6 +912,39 @@ static bool test_dfg_mba_machine_cone(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_projection_effects(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	const char *update = "7,r9,=,rcx,rbx,=[8],3,rbx,+=[4],rbx,[8],rax,=";
+	mu_assert_true (filter_is (anal, update, "rax", "rcx,rbx,=[8],3,rbx,+=[4],rbx,[8],rax,="), "live update needs both stores");
+	mu_assert_true (filter_is (anal, "7,r9,=,rcx,rbx,=[8],3,rbx,+=[4],rcx,rax,=", "rax", "rcx,rax,="), "dead update");
+	const char *trap = "7,r9,=,0,rbx,/=[8],rcx,rax,=";
+	mu_assert_true (filter_is (anal, trap, "rax", trap), "potentially trapping update");
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "xzr,?{,1,x0,=,}{,2,x0,=,}", "x0", "0x2,x0,="), "constant profile register");
+	mu_assert_true (filter_is (anal, "wzr,w1,+,w1,-,w0,=,w0,x0,=", "x0", "0x0,x0,="), "constant low word");
+	const char *write = "7,x9,=,x1,xzr,=,xzr,x0,=";
+	mu_assert_true (filter_is (anal, write, "x0", write), "constant is not a destination");
+	const char *safe = "7,x9,=,x1,!,?{,0,x0,=,}{,x1,x2,/,x0,=,}";
+	mu_assert_true (filter_is (anal, safe, "x0", "x1,!,?{,0,x0,=,}{,x1,x2,/,x0,=,}"), "nonzero divisor on else arm");
+	mu_assert_true (filter_is (anal, "7,x9,=,x1,?{,x1,x2,%,x0,=,}", "x0", "x1,?{,x1,x2,%,x0,=,}"), "nonzero on true arm");
+	const char *alias = "7,x9,=,x1,!,?{,0,x0,=,}{,0,w1,=,x1,x2,/,x0,=,}";
+	mu_assert_true (filter_is (anal, alias, "x0", alias), "intervening alias write invalidates test");
+	const char *wrong = "7,x9,=,x1,?{,0,x0,=,}{,x1,x2,/,x0,=,}";
+	mu_assert_true (filter_is (anal, wrong, "x0", wrong), "wrong arm does not establish nonzero");
+	const char *shift = "7,x9,=,x1,!,?{,1,}{,0,},x3,=,64,x1,%,x2,<<,x0,=";
+	mu_assert_true (filter_is (anal, shift, "x0", "64,x1,%,x2,<<,x0,="), "nonzero modulus across a join");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -951,6 +984,23 @@ static bool test_dfg_mba_long_projection(void) {
 	}
 	r_strbuf_append (expr, "x1,x0,=,x0,x0,^,x0,=");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "preserve traces beyond projection cap");
+	r_strbuf_set (expr, "");
+	for (i = 0; i < 200; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	r_strbuf_append (expr, "8,31,&,?{,3,x0,=,1,8,31,&,-,!,?{,9,x0,=,},}{,1,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "3,x0,="), "resolve nested constant guards");
+	r_anal_use (anal, "x86");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_strbuf_set (expr, "");
+	for (i = 0; i < 100; i++) {
+		r_strbuf_append (expr, "1,r9,+=,$p,pf,:=,0,cf,:=,");
+	}
+	r_strbuf_append (expr, "0x8000000000000000,rbx,=,63,$s,sf,:=,$z,zf,:=,sf,rax,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rax", "0x8000000000000000,rbx,=,63,$s,sf,:=,sf,rax,="), "keep hidden flag producer");
+	r_strbuf_append (expr, ",1,?{,0,rax,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rax", r_strbuf_get (expr)), "incomplete trace is not a proof");
 	r_strbuf_free (expr);
 	r_anal_free (anal);
 	r_io_free (io);
@@ -969,6 +1019,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_machine_cone);
 	mu_run_test (test_dfg_mba_long_projection);
+	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
 	mu_run_test (test_dfg_mba_memory);
