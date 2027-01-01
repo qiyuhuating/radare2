@@ -1730,16 +1730,17 @@ static bool mba_eval_needed(const MbaState *state, const ut64 *need, ut16 root, 
 
 // Small cones can depend on just a handful of individual input bits,
 // including carry-dependent bits. Enumerate their complete Cartesian product.
-static bool mba_residue(const MbaState *state, const ut64 *need, ut16 root, int *budget, ut64 *value) {
+typedef enum { MBA_RESIDUE_UNKNOWN, MBA_RESIDUE_CONSTANT, MBA_RESIDUE_VARIABLE } MbaResidue;
+static MbaResidue mba_residue(const MbaState *state, const ut64 *need, ut16 root, int *budget, ut64 *value) {
 	ut8 input[MBA_PACKED_INPUTS];
 	ut64 toggle[MBA_PACKED_INPUTS];
 	const int n = mba_support (state, need, root, input, toggle);
 	if (n < 0) {
-		return false;
+		return MBA_RESIDUE_UNKNOWN;
 	}
 	const int rows = 1 << n;
 	if (root * rows > *budget) {
-		return false;
+		return MBA_RESIDUE_UNKNOWN;
 	}
 	*budget -= root * rows;
 	ut64 values[MBA_NODES] = {0};
@@ -1752,16 +1753,16 @@ static bool mba_residue(const MbaState *state, const ut64 *need, ut16 root, int 
 			values[input[flip]] ^= toggle[flip];
 		}
 		if (!mba_eval_needed (state, need, root, values)) {
-			return false;
+			return MBA_RESIDUE_UNKNOWN;
 		}
 		const ut64 result = values[root] & state->mask;
 		if (row && result != constant) {
-			return false;
+			return MBA_RESIDUE_VARIABLE;
 		}
 		constant = result;
 	}
 	*value = constant;
-	return true;
+	return MBA_RESIDUE_CONSTANT;
 }
 
 // A result need not hold outside its own path. For a small complete bit
@@ -1774,14 +1775,22 @@ static bool mba_guarded_choice(const MbaState *state, int ops, ut64 *value, ut16
 	ut64 need[MBA_NODES] = {0};
 	const ut16 end = state->ends[state->npaths - 1] - 1;
 	int p, g;
+	ut16 top = 0;
 	for (p = 0; p < state->npaths; p++) {
-		mba_demand (state, need, state->roots[p]);
+		const ut16 root = state->roots[p];
+		need[root] = state->mask;
+		top = R_MAX (top, root);
 		for (g = 0; g < state->nguards; g++) {
-			if (state->predicates[p][g]) {
-				mba_demand (state, need, state->predicates[p][g]);
+			const ut16 test = state->predicates[p][g];
+			if (test) {
+				need[test] = state->mask;
+				top = R_MAX (top, test);
 			}
 		}
 	}
+	// Backward transfers distribute over the union of demanded bits.
+	// Seed every observation before traversing their common DAG once.
+	mba_demand (state, need, top);
 	ut8 input[MBA_PACKED_INPUTS];
 	ut64 toggle[MBA_PACKED_INPUTS];
 	const int n = mba_support (state, need, end, input, toggle);
@@ -2513,7 +2522,7 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_sparse_mode(MbaAlgebra *alg, cons
 		}
 	}
 	ut64 residue;
-	if (!unrestricted && forms[root].count && mba_residue (state, need, root, &alg->budget, &residue)) {
+	if (!unrestricted && forms[root].count && mba_residue (state, need, root, &alg->budget, &residue) == MBA_RESIDUE_CONSTANT) {
 		best = mba_number (alg, residue);
 	}
 	if (join) {
@@ -3844,10 +3853,54 @@ static ut16 operand_value(MbaState *state, MbaOperand op) {
 // Only a full-width expression can prove that the entire ESIL guard is zero.
 static MBA_NOINLINE bool mba_guard_prove(MbaState *state, ut16 id, ut64 *value) {
 	state->budget -= id;
+	const MbaNode *n = &state->nodes[id];
+	const MbaNode *a = &state->nodes[n->a], *b = &state->nodes[n->b];
+	// A local identity proves zero even when the common operand is a
+	// complex word. Avoid constructing an algebra for the same value twice.
+	if (n->a == n->b && (n->op == '^' || n->op == '-')) {
+		*value = 0;
+		return true;
+	}
+	// For a full-width symbolic input and a literal, variability (or an
+	// annihilator) follows directly from modular word semantics.
+	if ((a->op == 'i' && b->op == 'n') || (a->op == 'n' && b->op == 'i')) {
+		const ut64 c = a->op == 'n'? a->literal: b->literal;
+		switch (n->op) {
+		case '+': case '-': case '^':
+			return false;
+		case '&': case '*':
+			if (!c) {
+				*value = 0;
+				return true;
+			}
+			return false;
+		case '|':
+			if (c == UT64_MAX) {
+				*value = UT64_MAX;
+				return true;
+			}
+			return false;
+		case '<': case '>':
+			if ((a->op == 'n' && c >= 64) || (b->op == 'n' && !c)) {
+				*value = 0;
+				return true;
+			}
+			return false;
+		}
+	}
+	// Distinct free words admit two assignments with different results.
+	// Equal inputs are also variable for these operators (e.g. x+x).
+	if (a->op == 'i' && b->op == 'i' && (n->op == '+' || n->op == '-' || n->op == '*'
+			|| n->op == '&' || n->op == '|' || n->op == '^')) {
+		return false;
+	}
 	ut64 need[MBA_NODES] = {0};
 	mba_demand (state, need, id);
-	if (mba_residue (state, need, id, &state->budget, value)) {
-		return true;
+	const MbaResidue residue = mba_residue (state, need, id, &state->budget, value);
+	if (residue != MBA_RESIDUE_UNKNOWN) {
+		// Two different exact results rule out a constant. No symbolic
+		// algebra pass can prove the contrary.
+		return residue == MBA_RESIDUE_CONSTANT;
 	}
 	if (!state->nodes[id].a || state->budget < id) {
 		return false;

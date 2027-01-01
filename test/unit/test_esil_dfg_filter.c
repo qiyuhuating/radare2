@@ -458,6 +458,15 @@ static bool test_dfg_mba_guarded(void) {
 		// A nonzero one-bit mask is exactly that bit, not an arbitrary mask.
 		{ "1,x1,&,?{,1,x1,&,x3,+,x0,=,}{,1,x3,+,x0,=,}", "x3,0x1,+,x0,=" },
 		{ "3,x1,&,?{,3,x1,&,x3,+,x0,=,}{,3,x3,+,x0,=,}", NULL },
+		// Full-word local guard proofs must distinguish annihilators,
+		// variability, and shift operand order.
+		{ "x1,0,&,?{,7,x0,=,}{,9,x0,=,}", "0x9,x0,=" },
+		{ "x1,-1,|,?{,7,x0,=,}{,9,x0,=,}", "0x7,x0,=" },
+		{ "x1,0,*,?{,7,x0,=,}{,9,x0,=,}", "0x9,x0,=" },
+		{ "0,x1,-,?{,7,x0,=,}{,9,x0,=,}", NULL },
+		{ "x1,0,>>,?{,7,x0,=,}{,9,x0,=,}", "0x9,x0,=" },
+		{ "0,x1,>>,?{,7,x0,=,}{,9,x0,=,}", NULL },
+		{ "x1,x1,-,?{,x2,?{,3,x0,=,}{,5,x0,=,},}{,9,x0,=,}", "0x9,x0,=" },
 	};
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -511,6 +520,12 @@ static bool test_dfg_mba_guarded(void) {
 	free (expr);
 	r_strbuf_free (deep);
 	mu_assert_true (projected, "fall back to both arms after the emitter depth limit");
+	// Skipping an arm is not permission to ignore malformed boundaries.
+	const char *empty = "0,?{,1,,x0,=,}{,9,x0,=,}";
+	const char *bad = "0,?{,1,x0,=,}BAD,9,x0,=";
+	mu_assert_true (filter_is (anal, empty, "x0", empty), "reject empty token in skipped arm");
+	mu_assert_true (filter_is (anal, bad, "x0", bad), "reject malformed branch delimiter");
+
 	r_esil_free (esil);
 	r_anal_free (anal);
 	r_io_free (io);
