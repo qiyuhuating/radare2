@@ -999,6 +999,33 @@ static bool test_dfg_mba_bounded_extraction(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_word_polynomial(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Each expanded product is a multiple of
+	// (x | y) + (x & y) - x - y, which is zero in the word ring.
+	// The terms are interleaved so no local subtree exposes the identity.
+	const char *expr = "x2,x1,^,x2,x2,x1,|,-1,^,18446744073709551585,*,*,x2,x1,&,x2,x1,|,-1,^,31,*,*,"
+		"x2,x1,|,x2,7,*,*,x2,x1,&,x2,7,*,*,x2,x1,|,x2,x1,^,31,*,*,x1,x2,x1,|,-1,^,"
+		"18446744073709551585,*,*,x1,x2,x1,|,18446744073709551591,*,*,x2,x1,&,x2,-1,^,"
+		"x1,|,31,*,*,x2,x2,-1,^,x1,|,18446744073709551585,*,*,x1,x2,x1,^,"
+		"18446744073709551585,*,*,x2,x1,|,x2,x1,|,-1,^,31,*,*,x2,x2,"
+		"18446744073709551609,*,*,x1,x2,-1,^,x1,|,18446744073709551585,*,*,x2,x1,&,x2,"
+		"x1,|,25,*,*,x1,x2,18446744073709551609,*,*,x2,x2,x1,^,18446744073709551585,*,"
+		"*,x2,x2,x1,|,18446744073709551591,*,*,x2,x1,&,x2,x1,^,31,*,*,x2,x1,|,x2,x1,|,"
+		"25,*,*,x2,x1,|,x2,-1,^,x1,|,31,*,*,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,x0,"
+		"=";
+	mu_assert_true (filter_is (anal, expr, "x0", "x2,x1,^,x0,="), "cancel full-word products without dropping carries");
+	mu_assert_true (filter_is (anal, "x1,x2,|,-1,^,x1,x2,&,+,x0,=", "x0", "x1,x2,^,-1,^,x0,="),
+		"extract complemented Boolean directions directly");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1081,6 +1108,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_machine_cone);
 	mu_run_test (test_dfg_mba_lifted_words);
 	mu_run_test (test_dfg_mba_bounded_extraction);
+	mu_run_test (test_dfg_mba_word_polynomial);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
