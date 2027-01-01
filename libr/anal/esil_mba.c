@@ -18,8 +18,10 @@
 #define MBA_PATHS (1 << MBA_BRANCH_BITS)
 #if defined(__GNUC__) || defined(__clang__)
 #define MBA_NOINLINE __attribute__((noinline))
+#define MBA_COLD __attribute__((cold,noinline))
 #else
 #define MBA_NOINLINE
+#define MBA_COLD
 #endif
 
 typedef struct {
@@ -3683,22 +3685,35 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 
 // Lower the calculation to 32 bits only when the final full-width assignment
 // explicitly copies the low alias into the requested wide register.
-static bool mba_final_low_alias(MbaState *state, const RRegItem *target, const char *expr, size_t n, const char *reg) {
+static bool mba_final_low_alias(MbaState *state, const RRegItem *target, const char *expr, size_t n, const char *reg, size_t rn, bool *terminal_signext) {
 	if (target->size != 64 || !state->low_alias) {
 		return false;
 	}
-	const size_t rn = strlen (reg);
-	if (n <= rn + 4 || expr[n - 1] != '=' || expr[n - 2] != ',' || expr[n - rn - 3] != ','
-			|| memcmp (expr + n - rn - 2, reg, rn)) {
+	if (n <= rn + 4 || expr[n - 1] != '=' || expr[n - 2] != ',' || expr[n - rn - 3] != ',') {
 		return false;
 	}
 	const char *end = expr + n - rn - 3, *start = end;
+	const char last = end[-1];
+	// Reject arithmetic suffixes before comparing the destination name
+	// or looking up a register. Only the sign-extension terminal can
+	// request the bounded constant proof.
+	if (last == '~') {
+		*terminal_signext = n <= 512 && end - expr >= 2 && end[-2] == ','
+			&& !memcmp (expr + n - rn - 2, reg, rn);
+		return false;
+	}
+	if (!((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9') || last == '_'
+			|| (last >= 'A' && last <= 'Z')) || memcmp (expr + n - rn - 2, reg, rn)) {
+		return false;
+	}
 	while (start > expr && start[-1] != ',') {
 		start--;
 	}
 	char key[16];
 	size_t len = end - start;
-	if (!len || len >= sizeof (key)) {
+	// The expression parser accepts fixed lowercase register names only.
+	// Arithmetic operators and numeric literals are not alias candidates.
+	if (!len || len >= sizeof (key) || *start < 'a' || *start > 'z') {
 		return false;
 	}
 	memcpy (key, start, len);
@@ -3713,6 +3728,9 @@ static bool mba_final_low_alias(MbaState *state, const RRegItem *target, const c
 static RStrBuf *mba_slice(MbaState *state, ut16 root, const char *reg) {
 	if (!root) {
 		return NULL;
+	}
+	if (R_UNLIKELY (state->nodes[root].op == 'n' && state->trace_known && !state->guarded && !state->memory)) {
+		return r_strbuf_newf ("0x%" PFMT64x ",%s,=", state->nodes[root].literal & state->mask, reg);
 	}
 	bool live[MBA_NODES] = {0};
 	int i, ops = 0, inputs = 0;
@@ -4065,6 +4083,215 @@ static inline FUNC_ATTR_ALWAYS_INLINE bool mba_trace_binary(char op, MbaOperand 
 		result->constant = true;
 	}
 	return true;
+}
+
+// Prove just the bits observed by a sign extension. A bounded backward
+// transfer follows only demanded operands; unknown input bits are never
+// assigned arbitrary test values.
+static bool mba_dag_bits_constant(const MbaState *state, ut16 id, ut64 need, ut64 *value, int *budget, int depth) {
+	if (!need) {
+		*value = 0;
+		return true;
+	}
+	if (!id || *budget <= 0 || depth == MBA_STACK) {
+		return false;
+	}
+	(*budget)--;
+	const MbaNode *n = &state->nodes[id];
+	if (n->op == 'n') {
+		*value = n->literal & need;
+		return true;
+	}
+	if (n->op == 'i' || !n->a || !n->b) {
+		return false;
+	}
+	const MbaNode *x = &state->nodes[n->a], *y = &state->nodes[n->b];
+	// A constant mask transfers demand directly to the nonliteral side.
+	if ((n->op == '&' || n->op == '|' || n->op == '^') && (x->op == 'n' || y->op == 'n')) {
+		const bool first = x->op == 'n';
+		const ut64 literal = first? x->literal: y->literal;
+		const ut16 child = first? n->b: n->a;
+		if (n->op == '&') {
+			return mba_dag_bits_constant (state, child, need & literal, value, budget, depth + 1);
+		}
+		const ut64 wanted = n->op == '|'? need & ~literal: need;
+		if (!mba_dag_bits_constant (state, child, wanted, value, budget, depth + 1)) {
+			return false;
+		}
+		*value = (n->op == '|'? *value | literal: *value ^ literal) & need;
+		return true;
+	}
+	if ((n->op == '<' || n->op == '>') && x->op == 'n') {
+		const ut64 shift = x->literal;
+		if (shift >= 64) {
+			*value = 0;
+			return true;
+		}
+		const ut64 wanted = n->op == '<'? need >> shift: need << shift;
+		if (!mba_dag_bits_constant (state, n->b, wanted, value, budget, depth + 1)) {
+			return false;
+		}
+		*value = (n->op == '<'? *value << shift: *value >> shift) & need;
+		return true;
+	}
+	ut64 aneed = need, bneed = need;
+	switch (n->op) {
+	case '&':
+		if (x->op == 'n') {
+			bneed &= x->literal;
+		}
+		if (y->op == 'n') {
+			aneed &= y->literal;
+		}
+		break;
+	case '|':
+		if (x->op == 'n') {
+			bneed &= ~x->literal;
+		}
+		if (y->op == 'n') {
+			aneed &= ~y->literal;
+		}
+		break;
+	case '^':
+		if (n->a == n->b) {
+			*value = 0;
+			return true;
+		}
+		break;
+	case '+': case '-': case '*':
+		aneed = bneed = UT64_MAX >> r_bits_clz64 (need);
+		if (n->op == '*' && ((x->op == 'n' && !x->literal) || (y->op == 'n' && !y->literal))) {
+			*value = 0;
+			return true;
+		}
+		break;
+	case '<': case '>':
+		if (x->op != 'n') {
+			return false;
+		}
+		aneed = UT64_MAX;
+		bneed = x->literal >= 64? 0: n->op == '<'? need >> x->literal: need << x->literal;
+		break;
+	default:
+		return false;
+	}
+	ut64 a, b;
+	// For AND/OR, a literal is needed at its actual value even if the
+	// opposite operand fixes some output bits.
+	if (x->op == 'n') {
+		a = x->literal;
+	} else if (!mba_dag_bits_constant (state, n->a, aneed, &a, budget, depth + 1)) {
+		return false;
+	}
+	if (y->op == 'n') {
+		b = y->literal;
+	} else if (!mba_dag_bits_constant (state, n->b, bneed, &b, budget, depth + 1)) {
+		return false;
+	}
+	if (!mba_eval (n->op, a, b, value)) {
+		return false;
+	}
+	*value &= need;
+	return true;
+}
+
+// A proof reads a view of a definition without creating a new DAG node.
+// Only the bits covered by a little-endian containing write are available.
+typedef struct {
+	ut16 id;
+	ut8 shift, size, available;
+} MbaBitView;
+
+static MBA_NOINLINE MbaBitView mba_dag_alias_view(const MbaState *state, const MbaReg *reg, const RRegItem *item) {
+	ut64 overlap = reg->overlaps;
+	while (overlap) {
+		const MbaReg *other = &state->regs[r_bits_ctz64 (overlap)];
+		overlap &= overlap - 1;
+		const RRegItem *src = other->item;
+		if (!other->written || !other->value || src->offset < 0 || item->offset < src->offset
+				|| src->offset % 8 || item->offset % 8 || item->size % 8) {
+			continue;
+		}
+		const unsigned shift = item->offset - src->offset;
+		const unsigned span = R_MIN (src->size, state->bits);
+		if (shift < span && (ut64)item->offset + item->size <= (ut64)src->offset + src->size) {
+			return (MbaBitView){ other->value, shift, item->size, R_MIN (item->size, span - shift) };
+		}
+	}
+	return (MbaBitView){0};
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE MbaBitView mba_dag_view(const MbaState *state, MbaOperand op) {
+	if (!op.reg) {
+		return (MbaBitView){ op.value, 0, 64, 64 };
+	}
+	const MbaReg *slot = &state->regs[op.reg - 1];
+	const MbaReg *reg = &state->regs[slot->word];
+	const RRegItem *item = slot->item;
+	if (reg->value) {
+		return (MbaBitView){ reg->value, 0, item->size, R_MIN (item->size, state->bits) };
+	}
+	if (state->low_alias && reg->overlaps && mba_word (state, item)) {
+		return mba_dag_alias_view (state, reg, item);
+	}
+	return (MbaBitView){0};
+}
+
+static MBA_COLD MbaOperand mba_dag_signext_prove(MbaState *state, MbaBitView count, MbaBitView src, ut64 w) {
+	const ut64 mask = r_num_bitmask (R_MIN (w, (ut64)state->bits));
+	const ut64 observed = mask & r_num_bitmask (src.size);
+	if (observed & ~r_num_bitmask (src.available)) {
+		return (MbaOperand){0};
+	}
+	ut64 v = 0;
+	if (observed) {
+		const MbaNode *n = &state->nodes[src.id];
+		if (n->op == 'n') {
+			v = (n->literal >> src.shift) & observed;
+		} else {
+			if (n->op == 'i') {
+				return (MbaOperand){0};
+			}
+			int budget = R_MIN (24, state->budget);
+			const int initial = budget;
+			const bool proved = mba_dag_bits_constant (state, src.id, observed << src.shift, &v, &budget, 0);
+			state->budget -= initial - budget;
+			if (!proved) {
+				return (MbaOperand){0};
+			}
+			v = (v >> src.shift) & observed;
+		}
+	}
+	ut64 result = v;
+	if (w && w < 64) {
+		const ut64 sign = 1ULL << (w - 1);
+		result = (v ^ sign) - sign;
+	}
+	const ut16 id = src.id? mba_node (state, (MbaNode){ .op = 'n', .a = count.id, .b = src.id, .literal = result })
+		: mba_literal (state, result);
+	state->trace_known |= id != 0;
+	return (MbaOperand){ .value = id, .constant = id && (state->bits == 64 || w <= 32) };
+}
+
+static MBA_COLD MbaOperand mba_dag_signext(MbaState *state, MbaOperand a, MbaOperand b) {
+	if (state->bits != 64 && !a.constant) {
+		return (MbaOperand){0};
+	}
+	const MbaBitView count = mba_dag_view (state, a);
+	if (!count.id || count.available < count.size || state->nodes[count.id].op != 'n') {
+		return (MbaOperand){0};
+	}
+	const ut64 w = (state->nodes[count.id].literal >> count.shift) & r_num_bitmask (count.size);
+	if (!w && b.reg && mba_word (state, state->regs[b.reg - 1].item)) {
+		const ut16 id = mba_literal (state, 0);
+		state->trace_known |= id != 0;
+		return (MbaOperand){ .value = id, .constant = id != 0 };
+	}
+	const MbaBitView src = mba_dag_view (state, b);
+	if (!src.id || (w && state->nodes[src.id].op == 'i')) {
+		return (MbaOperand){0};
+	}
+	return mba_dag_signext_prove (state, count, src, w);
 }
 
 // A skipped arm changes nesting but not the operand stack. Each unknown
@@ -4442,7 +4669,9 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 			step->effect = MBA_OPAQUE;
 			step->reads = mba_source (stack[depth - 1]) | mba_source (stack[depth - 2]);
 			depth--;
-			if (exact && (right || (ch == '~' && len == 1))) {
+			if (R_UNLIKELY (!project && ch == '~' && len == 1 && !state->guarded && !state->memory && !state->opaque)) {
+				stack[depth - 1] = mba_dag_signext (state, stack[depth - 1], stack[depth]);
+			} else if (exact && (right || (ch == '~' && len == 1))) {
 				const MbaOperand a = mba_trace_constant (state, values, known, stack[depth - 1]);
 				const MbaOperand b = mba_trace_constant (state, values, known, stack[depth]);
 				mba_trace_binary (right? '>': '~', a, b, &stack[depth - 1]);
@@ -7350,6 +7579,493 @@ static RStrBuf *mba_long_project(RReg *regs, const MbaState *original, const cha
 	return projected;
 }
 
+// A bounded sparse physical-bit domain. Out-of-range bits stay unknown;
+// no physical addresses are hashed together. Partial writes replace only
+// the covered bits.
+typedef struct {
+	ut64 value[64], known[64], occupied;
+	bool valid;
+} MbaTraceBits;
+
+static inline bool mba_trace_bit_item(const RRegItem *item) {
+	return item->offset >= 0 && (item->size == 1
+		|| (item->size == 4 && item->offset % 8 <= 4)
+		|| (item->size % 8 == 0 && item->offset % 8 == 0));
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE void mba_trace_lane_write(MbaTraceBits *bits, unsigned lane, ut64 mask, ut64 value, ut64 known) {
+	if (lane >= 64) {
+		return;
+	}
+	const unsigned slot = lane;
+	const ut64 bit = 1ULL << slot;
+	if (!(bits->occupied & bit)) {
+		if (!known) {
+			return;
+		}
+		bits->occupied |= bit;
+		bits->value[slot] = value & known;
+		bits->known[slot] = known;
+	} else {
+		bits->value[slot] = (bits->value[slot] & ~mask) | (value & known);
+		bits->known[slot] = (bits->known[slot] & ~mask) | known;
+	}
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE void mba_trace_bit_write(MbaTraceBits *bits, const RRegItem *item, MbaKnown fact) {
+	if (!mba_trace_bit_item (item)) {
+		bits->valid = false;
+		return;
+	}
+	if (item->type != R_REG_TYPE_GPR) {
+		fact = (MbaKnown){0};
+	} else if (item->size == 1) {
+		// ESIL writes a one-bit register by truthiness, not truncation.
+		fact = fact.one? (MbaKnown){ .one = 1 }: fact.zero == UT64_MAX? (MbaKnown){ .zero = 1 }: (MbaKnown){0};
+	}
+	const unsigned lane = (unsigned)item->offset >> 6, shift = item->offset & 63;
+	const ut64 mask = r_num_bitmask (item->size);
+	const ut64 known = (fact.zero | fact.one) & mask, v = fact.one & mask;
+	mba_trace_lane_write (bits, lane, mask << shift, v << shift, known << shift);
+	if (item->size > 64 - shift) {
+		mba_trace_lane_write (bits, lane + 1, mask >> (64 - shift), v >> (64 - shift), known >> (64 - shift));
+	}
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE MbaKnown mba_trace_lane_read(const MbaTraceBits *bits, unsigned lane) {
+	const unsigned slot = lane;
+	if (slot < 64 && (bits->occupied & (1ULL << slot))) {
+		const ut64 one = bits->value[slot] & bits->known[slot];
+		return (MbaKnown){ bits->known[slot] ^ one, one };
+	}
+	return (MbaKnown){0};
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE MbaKnown mba_trace_literal(ut64 value) {
+	return (MbaKnown){ ~value, value };
+}
+
+typedef struct {
+	MbaKnown fact;
+	const RRegItem *reg; // a reference, read only at consumption
+} MbaBitWord;
+
+static inline FUNC_ATTR_ALWAYS_INLINE MbaKnown mba_bit_read(const MbaTraceBits *bits, MbaBitWord a) {
+	if (!a.reg) {
+		return a.fact;
+	}
+	const RRegItem *item = a.reg;
+	const unsigned lane = (unsigned)item->offset >> 6, shift = item->offset & 63;
+	const ut64 mask = r_num_bitmask (item->size);
+	const MbaKnown low = mba_trace_lane_read (bits, lane);
+	MbaKnown fact = { (low.zero >> shift) & mask, (low.one >> shift) & mask };
+	if (item->size > 64 - shift) {
+		const MbaKnown high = mba_trace_lane_read (bits, lane + 1);
+		fact.zero |= (high.zero << (64 - shift)) & mask;
+		fact.one |= (high.one << (64 - shift)) & mask;
+	}
+	fact.zero |= ~mask;
+	return fact;
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE MbaKnown mba_trace_bit_binary(char op, MbaKnown a, MbaKnown b) {
+	const ut64 ak = a.zero | a.one, bk = b.zero | b.one;
+	if (op == '~') {
+		if (a.one >= 64) {
+			return b;
+		}
+		if (ak != UT64_MAX) {
+			return (MbaKnown){0};
+		}
+		const unsigned width = a.one;
+		if (!width) {
+			return mba_trace_literal (0);
+		}
+		const ut64 low = r_num_bitmask (width), sign = 1ULL << (width - 1);
+		return (MbaKnown){ (b.zero & low) | ((b.zero & sign)? ~low: 0),
+			(b.one & low) | ((b.one & sign)? ~low: 0) };
+	}
+	if (ak == UT64_MAX && bk == UT64_MAX) {
+		ut64 value;
+		return mba_eval (op, a.one, b.one, &value)? mba_trace_literal (value): (MbaKnown){0};
+	}
+	switch (op) {
+	case '&': return (MbaKnown){ a.zero | b.zero, a.one & b.one };
+	case '|': return (MbaKnown){ a.zero & b.zero, a.one | b.one };
+	case '^': return (MbaKnown){ (a.zero & b.zero) | (a.one & b.one), (a.zero & b.one) | (a.one & b.zero) };
+	case '<': case '>':
+		if (a.one >= 64) {
+			return mba_trace_literal (0);
+		}
+		if (ak == UT64_MAX) {
+			const unsigned n = a.one;
+			return op == '<'? (MbaKnown){ (b.zero << n) | r_num_bitmask (n), b.one << n }
+				: (MbaKnown){ (b.zero >> n) | ~(UT64_MAX >> n), b.one >> n };
+		}
+		return (MbaKnown){0};
+	case '+': case '-':
+		// An unconstrained word can translate the entire modular range.
+		if (!ak || !bk) {
+			return (MbaKnown){0};
+		}
+		return mba_known_op (op, a, b, UT64_MAX);
+	case '*': {
+		if ((ak == UT64_MAX && !a.one) || (bk == UT64_MAX && !b.one)) {
+			return mba_trace_literal (0);
+		}
+		if (ak == UT64_MAX && a.one && !(a.one & (a.one - 1))) {
+			const unsigned n = r_bits_ctz64 (a.one);
+			return (MbaKnown){ (b.zero << n) | r_num_bitmask (n), b.one << n };
+		}
+		if (bk == UT64_MAX && b.one && !(b.one & (b.one - 1))) {
+			const unsigned n = r_bits_ctz64 (b.one);
+			return (MbaKnown){ (a.zero << n) | r_num_bitmask (n), a.one << n };
+		}
+		if (!ak || !bk) {
+			const ut64 possible = ~(ak? a.zero: b.zero);
+			return (MbaKnown){ .zero = possible? r_num_bitmask (r_bits_ctz64 (possible)): UT64_MAX };
+		}
+		MbaKnown k = mba_known_op (op, a, b, UT64_MAX);
+		// Both known lower prefixes determine their product modulo 2^n.
+		const unsigned na = ak == UT64_MAX? 64: r_bits_ctz64 (~ak);
+		const unsigned nb = bk == UT64_MAX? 64: r_bits_ctz64 (~bk);
+		const ut64 low = r_num_bitmask (R_MIN (na, nb)), one = (a.one * b.one) & low;
+		k.zero |= low ^ one;
+		k.one |= one;
+		return k;
+	}
+	}
+	return (MbaKnown){0};
+}
+
+typedef struct {
+	const char *token;
+	const RRegItem *item;
+	ut32 key;
+	ut8 length;
+} MbaBitReg;
+
+static MBA_NOINLINE const RRegItem *mba_bit_reg_lookup(const RRegSet *gprs, RStrs token) {
+	char key[MBA_REG_NAME];
+	const size_t len = r_strs_len (token);
+	size_t i;
+	if (!len || len >= sizeof (key)) {
+		return NULL;
+	}
+	for (i = 0; i < len; i++) {
+		const ut8 c = token.a[i];
+		if (!isalnum (c) && c != '_') {
+			return NULL;
+		}
+	}
+	memcpy (key, token.a, len);
+	key[len] = 0;
+	const RRegItem *item = ht_pp_find (gprs->ht_regs, key, NULL);
+	if (!item || item->arena != R_REG_TYPE_GPR || item->ro || item->is_float
+			|| item->size < 1 || item->size > 64 || item->offset < -2) {
+		return NULL;
+	}
+	if (item->offset < 0) {
+		return item->type == R_REG_TYPE_GPR? item: NULL;
+	}
+	if ((ut64)item->offset + item->size > (ut64)gprs->arena->size * 8 || !mba_trace_bit_item (item)) {
+		return NULL;
+	}
+	return item;
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE const RRegItem *mba_bit_reg(const RRegSet *gprs, MbaBitReg *cache, RStrs token) {
+	const size_t len = r_strs_len (token);
+	if (!len || len >= MBA_REG_NAME) {
+		return NULL;
+	}
+	const ut32 key = len == 1? (ut8)*token.a: r_read_le16 (token.a) | ((ut32)r_read_le16 (token.b - 2) << 16);
+	MbaBitReg *entry = &cache[((key * 2654435769U) >> 26)];
+	if (entry->length == len && entry->key == key && (len <= 4 || !memcmp (entry->token, token.a, len))) {
+		return entry->item;
+	}
+	const RRegItem *item = mba_bit_reg_lookup (gprs, token);
+	if (item) {
+		*entry = (MbaBitReg){ .token = token.a, .item = item, .key = key, .length = len };
+	}
+	return item;
+}
+
+// Fuse the common stack-neutral flag update without manufacturing and
+// consuming its unknown flag value. This has the same stack effect as
+// the validated general parser.
+static inline const char *mba_bit_weak(const RRegSet *gprs, MbaBitReg *cache, MbaTraceBits *bits, const char *p, const char *end, int *count) {
+	while (end - p >= 7 && *count <= MBA_PROJECT_STEPS - 4) {
+		const char *dst;
+		int n;
+		if (*p == '$' && (p[1] == 'z' || p[1] == 'p') && p[2] == ',') {
+			dst = p + 3;
+			n = 3;
+		} else if (*p >= '0' && *p <= '9') {
+			const char *q = p + 1 + (p[1] >= '0' && p[1] <= '9');
+			if (*q != ',' || end - q < 4 || q[1] != '$' || q[3] != ',' || !mba_flag_index (q[2])) {
+				break;
+			}
+			dst = q + 4;
+			n = 4;
+		} else {
+			break;
+		}
+		if (end - dst < 5 || memcmp (dst + 2, ",:=", 3) || (dst[5] && dst[5] != ',')) {
+			break;
+		}
+		const RRegItem *item = mba_bit_reg (gprs, cache, r_strs_new (dst, dst + 2));
+		if (!item || item->offset < 0) {
+			break;
+		}
+		mba_trace_bit_write (bits, item, (MbaKnown){0});
+		*count += n;
+		p = dst + 5 + (dst[5] == ',');
+	}
+	return p;
+}
+
+// A direct source, destination and write form a stack-neutral triplet.
+// Its fact can be transferred in one iteration rather than three.
+static inline bool mba_bit_assign(const RRegSet *gprs, MbaBitReg *cache, MbaTraceBits *bits, MbaBitWord src, const char **next, const char *end, int *count) {
+	const char *p = *next;
+	if (p == end || *p < 'a' || *p > 'z' || *count > MBA_PROJECT_STEPS - 2) {
+		return false;
+	}
+	const char *comma = mba_token_end (p, end);
+	if (comma == end || comma == p || comma + 1 == end) {
+		return false;
+	}
+	const char *op = comma + 1;
+	const bool assign = (*op == '=' && (!op[1] || op[1] == ','))
+		|| (*op == ':' && op[1] == '=' && (!op[2] || op[2] == ','));
+	const bool compound = (*op == '+' || *op == '-' || *op == '*' || *op == '&' || *op == '|' || *op == '^')
+		&& op[1] == '=' && (!op[2] || op[2] == ',');
+	if (!assign && !compound) {
+		return false;
+	}
+	const RRegItem *dst = mba_bit_reg (gprs, cache, r_strs_new (p, comma));
+	if (!dst || dst->offset < 0) {
+		return false;
+	}
+	MbaKnown k = mba_bit_read (bits, src);
+	if (compound) {
+		k = mba_trace_bit_binary (*op, k, mba_bit_read (bits, (MbaBitWord){ .reg = dst }));
+	}
+	mba_trace_bit_write (bits, dst, k);
+	op += *op == '='? 1: 2;
+	*next = op + (*op == ',');
+	*count += 2;
+	return true;
+}
+
+// Prove a constant on a single straight-line stream without allocating a
+// dependence graph or materializing a liveness tape. If any prerequisite
+// is unsupported, or the target remains unknown, leave the original
+// parser entirely untouched.
+static MBA_NOINLINE RStrBuf *mba_bit_stream(const RRegSet *gprs, const char *expr, const char *end, const RRegItem *target, const char *reg) {
+	MbaTraceBits bits;
+	bits.occupied = 0;
+	bits.valid = true;
+	MbaBitReg cache[64] = {{0}};
+	MbaBitWord stack[MBA_STACK];
+	int depth = 0, count = 0;
+	const char *p = expr;
+	while (p < end) {
+		if (!depth && (*p == '$' || (*p >= '0' && *p <= '9'))) {
+			p = mba_bit_weak (gprs, cache, &bits, p, end, &count);
+			if (p == end) {
+				break;
+			}
+		}
+		if (++count > MBA_PROJECT_STEPS) {
+			return NULL;
+		}
+		const char *stop = mba_token_end (p, end);
+		if (stop == p) {
+			return NULL;
+		}
+		const RStrs token = r_strs_new (p, stop);
+		const size_t len = stop - p;
+		const char ch = *p;
+		p = stop + (stop < end);
+		if (ch >= 'a' && ch <= 'z') {
+			const RRegItem *item = mba_bit_reg (gprs, cache, token);
+			if (!item || depth == MBA_STACK) {
+				return NULL;
+			}
+			const MbaBitWord src = item->offset < 0?
+				(MbaBitWord){ .fact = mba_trace_literal (item->offset == -1? 0: UT64_MAX) }
+				: (MbaBitWord){ .reg = item };
+			if (depth || !mba_bit_assign (gprs, cache, &bits, src, &p, end, &count)) {
+				stack[depth++] = src;
+			}
+			continue;
+		}
+		if ((ch >= '0' && ch <= '9') || (ch == '-' && len == 2 && token.a[1] == '1')) {
+			ut64 literal;
+			if (depth == MBA_STACK || !mba_parse_number (token, &literal)) {
+				return NULL;
+			}
+			const MbaBitWord src = { .fact = mba_trace_literal (literal) };
+			if (depth || !mba_bit_assign (gprs, cache, &bits, src, &p, end, &count)) {
+				stack[depth++] = src;
+			}
+			continue;
+		}
+		const bool arithmetic = ch == '&' || ch == '|' || ch == '^' || ch == '+' || ch == '-' || ch == '*';
+		const bool compound = arithmetic && len == 2 && token.a[1] == '=';
+		const bool assign = (ch == '=' && len == 1) || (ch == ':' && len == 2 && token.a[1] == '=');
+		const bool longmul = ch == 'L' && r_strs_equals_str (token, "L*");
+		const bool right = (ch == '>' && len == 2 && token.a[1] == '>') || (ch == 'L' && r_strs_equals_str (token, "LSR"));
+		const bool binary = (arithmetic && len == 1) || (ch == '<' && len == 2 && token.a[1] == '<')
+			|| right || longmul || (ch == '~' && len == 1);
+		if (binary || assign || compound) {
+			if (depth < 2) {
+				return NULL;
+			}
+			const MbaBitWord dst = stack[--depth], src = stack[--depth];
+			const MbaKnown a = mba_bit_read (&bits, src);
+			MbaKnown k = a;
+			if (!assign) {
+				const MbaKnown b = mba_bit_read (&bits, dst);
+				k = mba_trace_bit_binary (longmul? '*': right? '>': ch, a, b);
+			}
+			if (assign || compound) {
+				if (!dst.reg) {
+					return NULL;
+				}
+				mba_trace_bit_write (&bits, dst.reg, k);
+			} else {
+				if (longmul) {
+					stack[depth++] = (MbaBitWord){0}; // high word remains unknown
+				}
+				stack[depth++] = (MbaBitWord){ .fact = k };
+			}
+			continue;
+		}
+		if (len == 2 && ch == '$') {
+			const char f = token.a[1];
+			const bool pop = f != 'z' && f != 'p';
+			if ((pop && !mba_flag_index (f)) || depth < pop || depth - pop == MBA_STACK) {
+				return NULL;
+			}
+			depth -= pop;
+			stack[depth++] = (MbaBitWord){0};
+			continue;
+		}
+		if (ch == '=' && len == 2 && token.a[1] == '=') {
+			if (depth < 2) {
+				return NULL;
+			}
+			depth -= 2;
+			continue;
+		}
+		if ((ch == '!' && len == 1) || (ch == 'N' && r_strs_equals_str (token, "NUM"))) {
+			if (!depth) {
+				return NULL;
+			}
+			MbaKnown k = mba_bit_read (&bits, stack[depth - 1]);
+			if (ch == '!') {
+				k = k.one? mba_trace_literal (0): k.zero == UT64_MAX? mba_trace_literal (1): (MbaKnown){ .zero = ~1ULL };
+			}
+			stack[depth - 1] = (MbaBitWord){ .fact = k };
+			continue;
+		}
+		if ((ch == 'S' && r_strs_equals_str (token, "SWAP")) || (ch == 'R' && r_strs_equals_str (token, "ROT"))) {
+			const int n = ch == 'S'? 2: 3;
+			if (depth < n) {
+				return NULL;
+			}
+			const MbaBitWord first = stack[depth - n];
+			int j;
+			for (j = depth - n; j < depth - 1; j++) {
+				stack[j] = stack[j + 1];
+			}
+			stack[depth - 1] = first;
+			continue;
+		}
+		if (ch == 'D' && r_strs_equals_str (token, "DUP")) {
+			if (!depth || depth == MBA_STACK) {
+				return NULL;
+			}
+			stack[depth] = stack[depth - 1];
+			depth++;
+			continue;
+		}
+		if (ch == 'P' && r_strs_equals_str (token, "POP")) {
+			if (!depth) {
+				return NULL;
+			}
+			depth--;
+			continue;
+		}
+		// These are pure two-operand operations; their values remain
+		// unknown, but other independent register facts still survive.
+		if (r_strs_equals_str (token, "ASR") || r_strs_equals_str (token, "ROR")
+				|| r_strs_equals_str (token, "ROL") || r_strs_equals_str (token, "CLZ")
+				|| r_strs_equals_str (token, "<") || r_strs_equals_str (token, ">")
+				|| r_strs_equals_str (token, "<=") || r_strs_equals_str (token, ">=")) {
+			if (depth < 2) {
+				return NULL;
+			}
+			depth--;
+			stack[depth - 1] = (MbaBitWord){0};
+			continue;
+		}
+		// No branches, memory, division, traps, or unrecognized operations.
+		return NULL;
+	}
+	if (depth || !bits.valid) {
+		return NULL;
+	}
+	const MbaKnown result = mba_bit_read (&bits, (MbaBitWord){ .reg = target });
+	return (result.zero | result.one) == UT64_MAX? r_strbuf_newf ("0x%" PFMT64x ",%s,=", result.one, reg): NULL;
+}
+
+// Cheap lexical witness of a literal register write. The complete trace
+// parser remains the authority on valid tokens and register semantics.
+static bool mba_trace_seed(const char *expr) {
+	const char *p = expr;
+	while ((p = strchr (p, '='))) {
+		const char *eq = p++;
+		if (*p && *p != ',') {
+			continue;
+		}
+		if (eq > expr && eq[-1] == ':') {
+			continue;
+		}
+		if (eq == expr || eq[-1] != ',') {
+			continue;
+		}
+		const char *dst = eq - 1;
+		while (dst > expr && dst[-1] != ',') {
+			dst--;
+		}
+		if (dst == expr || *dst < 'a' || *dst > 'z') {
+			continue;
+		}
+		const char *src = dst - 1;
+		while (src > expr && src[-1] != ',') {
+			src--;
+		}
+		if ((*src >= '0' && *src <= '9') || (*src == '-' && src[1] == '1')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static MBA_NOINLINE RStrBuf *mba_terminal_bit_stream(const MbaState *state, const MbaReg *target, const char *expr, size_t length, const char *reg) {
+	if (!state->low_alias || target->item->size < 32 || !mba_trace_bit_item (target->item)
+			|| memchr (expr, '?', length) || memchr (expr, '[', length)
+			|| memchr (expr, '/', length) || memchr (expr, '%', length) || !mba_trace_seed (expr)) {
+		return NULL;
+	}
+	return mba_bit_stream (state->gprs, expr, expr + length, target->item, reg);
+}
+
 static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, bool allow_projection, bool *try_dfg) {
 	MbaStep trace[MBA_STEPS];
 	MbaState state;
@@ -7372,12 +8088,22 @@ static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, 
 		return r_strbuf_new (expr);
 	}
 	const size_t length = strlen (expr);
-	state.zero_extend = mba_final_low_alias (&state, target->item, expr, length, reg);
+	bool terminal_signext = false;
+	state.zero_extend = mba_final_low_alias (&state, target->item, expr, length, reg, target->length, &terminal_signext);
 	state.bits = state.zero_extend || target->item->size == 32? 32: 64;
 	state.mask = r_num_bitmask (state.bits);
 	// Long pure expressions can exhaust the graph even with shallow stacks.
 	// Avoid the streaming setup for ordinary mixed instruction windows.
 	const bool pure = length && strchr (expr, '=') == expr + length - 1;
+	// A short trace ending in a sign-extension assignment is a bounded
+	// opportunity for a proof without a DAG. All other inputs keep the
+	// existing parser, without scanning them to look for candidate sites.
+	if (R_UNLIKELY (terminal_signext && allow_projection && !pure)) {
+		RStrBuf *out = mba_terminal_bit_stream (&state, target, expr, length, reg);
+		if (out) {
+			return out;
+		}
+	}
 	state.pure = pure;
 	const bool streamed = length >= 256 && pure;
 	if (streamed) {

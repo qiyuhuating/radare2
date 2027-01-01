@@ -1552,6 +1552,65 @@ static bool test_dfg_mba_trace_signext(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_signext_demand(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	static const struct {
+		const char *expr, *reg, *expected;
+	} cases[] = {
+		{ "0x80,rax,=,8,al,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0xffffff00,rax,&,8,SWAP,~,rdx,=", "rdx", "0x0,rdx,=" },
+		{ "0xffffff00,rax,&,0x80,|,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0xffffff00,rax,&,0x7f,|,1,+,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0xff00,rax,&,16,SWAP,~,rdx,=", "rdx", "0xff00,rax,&,16,SWAP,~,rdx,=" },
+		// The count in a low-word projection is not its complete register.
+		{ "0x100000008,rbx,=,rbx,eax,~,edx,=", "edx", "0x100000008,rbx,=,rbx,eax,~,edx,=" },
+		{ "rax,NUM,0x80,rax,=,8,SWAP,~,rdx,=", "rdx", "rax,NUM,8,SWAP,~,rdx,=" },
+		{ "rax,0x80,rax,=,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "8,al,~,rdx,=", "rdx", "8,al,~,rdx,=" },
+		{ "0,rax,~,rdx,=", "rdx", "0x0,rdx,=" },
+		{ "0x1234,rax,=,65,rax,~,rdx,=", "rdx", "0x1234,rdx,=" },
+		{ "0x1234,rax,=,8,ah,~,rdx,=", "rdx", "0x12,rdx,=" },
+		{ "0x80,eax,=,8,rax,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0x11223344,rax,=,0xaa,ah,=,16,rax,~,rdx,=", "rdx", "0xffffffffffffaa44,rdx,=" },
+		{ "0x80,al,=,0x7f,ah,=,16,rax,~,rdx,=", "rdx", "0x7f80,rdx,=" },
+		{ "0x1234,rax,=,rbx,al,=,8,rax,~,rdx,=", "rdx", "0x1234,rax,=,rbx,al,=,8,rax,~,rdx,=" },
+		{ "0x80,eax,=,rax,NUM,0,rax,=,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0x80,eax,=,$z,zf,:=,8,rax,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+	};
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (filter_is (anal, cases[i].expr, cases[i].reg, cases[i].expected),
+			"exact demanded bits and unproved counts");
+	}
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "0xffffff00,x1,&,0x80,|,8,SWAP,~,x0,=", "x0", "0xffffffffffffff80,x0,="),
+		"ARM demanded sign bit");
+	mu_assert_true (filter_is (anal, "0x80000000,w1,=,32,x1,~,x0,=", "x0", "0xffffffff80000000,x0,="),
+		"known low word suffices for sign extension");
+	mu_assert_true (filter_is (anal, "0x123456789abcdef0,x1,=,0x89abcdef,w1,=,64,x1,~,x0,=", "x0", "0x1234567889abcdef,x0,="),
+		"preserve known high word when assigning a low alias");
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr x0 .64 .56 0\ngpr x1 .16 .64 0\ngpr x2 .64 .192 0\n"), "cross-lane alias profile");
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "0x1122334455667788,x0,=,0x99aa,x1,=,24,x0,~,x2,=", "x2",
+		"0xffffffffff99aa88,x2,="), "an overlapping write straddles physical lanes");
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr x0 .64 .0 0\ngpr x1 .1 .0 0\ngpr x2 .64 .64 0\n"), "one-bit alias profile");
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "2,x1,=,1,x0,~,x2,=", "x2",
+		"0xffffffffffffffff,x2,="), "one-bit writes use truthiness");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 int main(int argc, char **argv) {
 	mu_run_test (test_filter_regs);
 	mu_run_test (test_lemon_const_folder);
@@ -1575,6 +1634,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_lane_collision);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_trace_signext);
+	mu_run_test (test_dfg_mba_signext_demand);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
