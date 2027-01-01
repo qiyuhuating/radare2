@@ -1331,6 +1331,76 @@ static bool test_dfg_mba_lazy_masked(void) {
 	mu_end;
 }
 
+static void append_mba_frame_term(RStrBuf *expr, unsigned i, ut64 c) {
+	const ut64 a = (i + 1) * 0x9e3779b97f4a7c15ULL;
+	const ut64 b = (i + 3) * 0xd1b54a32d192ed03ULL;
+	r_strbuf_appendf (expr, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,0x%"PFMT64x",*,+", a, b, c);
+}
+
+static bool test_dfg_mba_scale_frames(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	RStrBuf *expr = r_strbuf_new ("0");
+	RStrBuf *flat = r_strbuf_new ("0");
+	unsigned i;
+	// Interleave odd frame changes with independent incoming terms.
+	// An even multiplier forces exact nonunit materialization on the
+	// next addition, not an invalid modular inverse.
+	for (i = 0; i < 256; i++) {
+		append_mba_frame_term (expr, i, i + 1);
+		r_strbuf_append (expr, i == 190? ",2,*": ",3,*");
+	}
+	ut64 scale = 1;
+	for (i = 256; i-- > 0;) {
+		scale *= i == 190? 2: 3;
+		append_mba_frame_term (flat, i, (i + 1) * scale);
+	}
+	r_strbuf_append (expr, ",");
+	r_strbuf_append (expr, r_strbuf_get (flat));
+	r_strbuf_append (expr, ",-,x1,x2,^,+,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"odd coordinate inverses and even nonunit normalization");
+
+	// 704 distinct terms multiplied thousands of times: the former
+	// per-coefficient budget exhausted before the cancellation.
+	r_strbuf_set (expr, "0");
+	r_strbuf_set (flat, "0");
+	for (i = 0; i < 704; i++) {
+		append_mba_frame_term (expr, i, i + 1);
+	}
+	scale = 1;
+	for (i = 0; i < 3328; i++) {
+		r_strbuf_append (expr, ",3,*");
+		scale *= 3;
+	}
+	for (i = 704; i-- > 0;) {
+		append_mba_frame_term (flat, i, (i + 1) * scale);
+	}
+	r_strbuf_append (expr, ",");
+	r_strbuf_append (expr, r_strbuf_get (flat));
+	r_strbuf_append (expr, ",-,x1,x2,^,+,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"defer and combine thousands of whole-form scalar factors");
+
+	// A nonzero even coordinate frame can annihilate all stored
+	// coefficients individually. The following bitwise use must see zero.
+	r_strbuf_set (expr, "0");
+	for (i = 0; i < 704; i++) {
+		append_mba_frame_term (expr, i, 2 * (i + 1));
+	}
+	r_strbuf_append (expr, ",3,*,5,*,7,*,9,*,0x8000000000000000,*,x2,^,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x2,x0,="),
+		"normalize annihilated coefficients before bitwise use");
+	r_strbuf_free (flat);
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_lane_collision(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1455,6 +1525,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_signature_partition);
 	mu_run_test (test_dfg_mba_hybrid_stream);
 	mu_run_test (test_dfg_mba_lazy_masked);
+	mu_run_test (test_dfg_mba_scale_frames);
 	mu_run_test (test_dfg_mba_lane_collision);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);

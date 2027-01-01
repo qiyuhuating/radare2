@@ -5572,20 +5572,34 @@ static bool mba_semi_op(MbaStreamValue *a, MbaStreamValue *b, char op,
 #define MBA_LAZY_ROWS (1U << MBA_SEMI_VARS)
 #define MBA_LAZY_TABLES 1024
 #define MBA_LAZY_WORDS (MBA_LAZY_TABLES / 64)
+#define MBA_LAZY_META (1 + MBA_LAZY_TABLES + MBA_LAZY_WORDS)
+#define MBA_LAZY_FRAME_MIN 64
+#define MBA_LAZY_FRAME_WORK 2048
 
 typedef struct {
 	ut64 tables[MBA_LAZY_TABLES][MBA_LAZY_ROWS];
 	ut16 heads[MBA_LAZY_TABLES], next[MBA_LAZY_TABLES];
 	unsigned count;
+	bool framed;
+	unsigned scale_work;
 } MbaLazyContext;
 
 static ut16 mba_lazy_intern(MbaLazyContext *ctx, const ut64 *table) {
-	ut64 h = 0xcbf29ce484222325ULL;
+	// Four independent accumulators avoid the serial dependency of
+	// a word-at-a-time hash. The hash is only a bucket selector:
+	// complete table equality remains mandatory on every match.
+	ut64 h0 = 0, h1 = 0, h2 = 0, h3 = 0;
 	unsigned r;
-	for (r = 0; r < MBA_LAZY_ROWS; r++) {
-		h = (h ^ table[r]) * 0x100000001b3ULL;
-		h ^= h >> 32;
+	for (r = 0; r < MBA_LAZY_ROWS; r += 4) {
+		h0 += table[r] * (0x9e3779b97f4a7c15ULL + r);
+		h1 += table[r + 1] * (0xd1b54a32d192ed03ULL + r);
+		h2 += table[r + 2] * (0x94d049bb133111ebULL + r);
+		h3 += table[r + 3] * (0xbf58476d1ce4e5b9ULL + r);
 	}
+	ut64 h = h0 ^ ((h1 << 17) | (h1 >> 47)) ^ ((h2 << 31) | (h2 >> 33)) ^ ((h3 << 49) | (h3 >> 15));
+	h ^= h >> 32;
+	h *= 0x9e3779b97f4a7c15ULL;
+	h ^= h >> 29;
 	const unsigned slot = h & (MBA_LAZY_TABLES - 1);
 	ut16 id;
 	for (id = ctx->heads[slot]; id; id = ctx->next[id - 1]) {
@@ -5657,6 +5671,7 @@ static void mba_lazy_promote(MbaStreamValue *v) {
 	bits[id >> 6] = 1ULL << (id & 63);
 	v->rows[1 + id] = c;
 	v->dense = true;
+	v->rows[MBA_LAZY_META] = v->rows[MBA_LAZY_META + 1] = 1;
 }
 
 static inline void mba_lazy_update(MbaStreamValue *v, unsigned id, ut64 c, ut64 mask) {
@@ -5676,7 +5691,29 @@ static inline void mba_lazy_update(MbaStreamValue *v, unsigned id, ut64 c, ut64 
 	}
 }
 
-static void mba_lazy_scale(MbaStreamValue *v, ut64 k, ut64 mask) {
+// An indexed form lives in a modular scale frame: actual coefficients
+// are frame * stored coefficients. Scaling an entire sum is O(1).
+// An odd frame is invertible over Z/2^width; incoming terms are mapped
+// into its coordinates rather than visiting existing coefficients.
+static inline ut64 mba_lazy_frame(const MbaStreamValue *v) {
+	return v->dense? v->rows[MBA_LAZY_META]: 1;
+}
+
+static ut64 mba_lazy_inverse(MbaStreamValue *v, ut64 mask) {
+	ut64 *cache = &v->rows[MBA_LAZY_META + 1];
+	if (!*cache) {
+		const ut64 odd = v->rows[MBA_LAZY_META];
+		ut64 inv = 1;
+		unsigned i;
+		for (i = 0; i < 6; i++) {
+			inv *= 2 - odd * inv;
+		}
+		*cache = inv & mask;
+	}
+	return *cache;
+}
+
+static void mba_lazy_scale_plain(MbaStreamValue *v, ut64 k, ut64 mask) {
 	if (!v->dense) {
 		v->rows[2] = (v->rows[2] * k) & mask;
 		v->arity = !!v->rows[2];
@@ -5699,21 +5736,64 @@ static void mba_lazy_scale(MbaStreamValue *v, ut64 k, ut64 mask) {
 	}
 }
 
+static void mba_lazy_scale_frame(MbaStreamValue *v, ut64 k, ut64 mask) {
+	if (!v->dense) {
+		v->rows[2] = (v->rows[2] * k) & mask;
+		v->arity = !!v->rows[2];
+		return;
+	}
+	const ut64 frame = (v->rows[MBA_LAZY_META] * k) & mask;
+	v->rows[MBA_LAZY_META] = frame;
+	v->rows[MBA_LAZY_META + 1] = frame == 1;
+	if (!frame) {
+		v->arity = 0;
+	}
+}
+
+// Nonunit frames cannot be inverted. Defer their expansion across
+// arbitrarily many scalar operations; materialize only before a join
+// requiring independent coefficients (or a test for a constant).
+static bool mba_lazy_normalize(MbaStreamValue *v, ut64 mask, int *budget) {
+	if (v->kind != MBA_STREAM_LINEAR || !v->dense) {
+		return true;
+	}
+	const ut64 frame = v->rows[MBA_LAZY_META];
+	if (frame & 1) {
+		return true;
+	}
+	if ((*budget -= v->arity) < 0) {
+		return false;
+	}
+	mba_lazy_scale_plain (v, frame, mask);
+	v->rows[MBA_LAZY_META] = v->rows[MBA_LAZY_META + 1] = 1;
+	if (!v->arity) {
+		v->kind = MBA_STREAM_CONST;
+	}
+	return true;
+}
+
 static inline void mba_lazy_swap(MbaStreamValue *a, MbaStreamValue *b) {
 	const MbaStreamValue tmp = *a;
 	*a = *b;
 	*b = tmp;
 }
 
-static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin, ut64 mask, int *budget) {
+static inline FUNC_ATTR_ALWAYS_INLINE bool mba_lazy_op_mode(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin, ut64 mask, int *budget, bool framed) {
 	if (op == '&' || op == '|' || op == '^') {
-		if (a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR || (*budget -= 1U << nin) < 0) {
+		if ((framed && (!mba_lazy_normalize (a, mask, budget) || !mba_lazy_normalize (b, mask, budget)))
+				|| a->kind == MBA_STREAM_LINEAR || b->kind == MBA_STREAM_LINEAR || (*budget -= 1U << nin) < 0) {
 			return false;
 		}
 		mba_semi_bitwise (a, b, op, nin);
 		return true;
 	}
 	if (!mba_lazy_form (ctx, a, mask) || !mba_lazy_form (ctx, b, mask)) {
+		return false;
+	}
+	// A nonunit frame may have annihilated every stored coefficient.
+	// Before combining two sums, recover their exact live support.
+	if (framed && a->kind == MBA_STREAM_LINEAR && b->kind == MBA_STREAM_LINEAR
+			&& (!mba_lazy_normalize (a, mask, budget) || !mba_lazy_normalize (b, mask, budget))) {
 		return false;
 	}
 	const unsigned na = a->kind == MBA_STREAM_CONST? 0: a->arity;
@@ -5727,13 +5807,22 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 		if (nb) {
 			mba_lazy_swap (a, b);
 		}
-		if ((*budget -= k == 1 || !k? 1: na + nb + 1) < 0) {
+		bool frame = framed;
+		if (!framed && k > 1 && na + nb >= MBA_LAZY_FRAME_MIN) {
+			ctx->scale_work += na + nb;
+			frame = ctx->framed = ctx->scale_work >= MBA_LAZY_FRAME_WORK;
+		}
+		if ((*budget -= frame || k == 1 || !k? 1: na + nb + 1) < 0) {
 			return false;
 		}
 		if (!k) {
 			a->arity = 0;
 		} else if (k != 1 && (na || nb)) {
-			mba_lazy_scale (a, k, mask);
+			if (frame) {
+				mba_lazy_scale_frame (a, k, mask);
+			} else {
+				mba_lazy_scale_plain (a, k, mask);
+			}
 		}
 		a->rows[0] = (x * y) & mask;
 		a->kind = (na || nb) && a->arity? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
@@ -5748,7 +5837,7 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 	const unsigned large = swap? nb: na, small = swap? na: nb;
 	const bool neglarge = op == '-' && !swap;
 	const bool negsmall = op == '-' && swap;
-	if ((*budget -= 1 + small + (neglarge? large: 0)) < 0) {
+	if ((*budget -= 1 + small + (!framed && neglarge? large: 0)) < 0) {
 		return false;
 	}
 	const ut64 constant = (y + (op == '-'? 0 - x: x)) & mask;
@@ -5758,7 +5847,15 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 		return true;
 	}
 	if (neglarge) {
-		mba_lazy_scale (a, mask, mask);
+		if (framed) {
+			mba_lazy_scale_frame (a, mask, mask);
+		} else {
+			mba_lazy_scale_plain (a, mask, mask);
+			if (large >= MBA_LAZY_FRAME_MIN) {
+				ctx->scale_work += large;
+				ctx->framed = ctx->scale_work >= MBA_LAZY_FRAME_WORK;
+			}
+		}
 	}
 	if (small) {
 		if (!a->dense && !b->dense && a->rows[1] == b->rows[1]) {
@@ -5769,8 +5866,9 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 			if (!a->dense) {
 				mba_lazy_promote (a);
 			}
+			const ut64 ratio = framed? mba_lazy_inverse (a, mask) * mba_lazy_frame (b): 1;
 			if (!b->dense) {
-				const ut64 c = b->rows[2];
+				const ut64 c = b->rows[2] * ratio;
 				mba_lazy_update (a, b->rows[1] - 1, (negsmall? 0 - c: c) & mask, mask);
 			} else {
 				unsigned w;
@@ -5779,7 +5877,7 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 					while (live) {
 						const unsigned id = 64 * w + r_bits_ctz64 (live);
 						live &= live - 1;
-						const ut64 c = b->rows[1 + id];
+						const ut64 c = b->rows[1 + id] * ratio;
 						mba_lazy_update (a, id, (negsmall? 0 - c: c) & mask, mask);
 					}
 				}
@@ -5789,6 +5887,22 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 	a->rows[0] = constant;
 	a->kind = a->arity? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
 	return true;
+}
+
+// Keep the common indexed-accumulator loop specialized. Activate frames
+// only after repeated large weighted operations would actually scan a
+// substantial number of coefficients. No replay or answer cache is used.
+static MBA_NOINLINE bool mba_lazy_framed_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *b,
+		char op, unsigned nin, ut64 mask, int *budget) {
+	return mba_lazy_op_mode (ctx, a, b, op, nin, mask, budget, true);
+}
+
+static inline bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *b,
+		char op, unsigned nin, ut64 mask, int *budget) {
+	if (ctx->framed) {
+		return mba_lazy_framed_op (ctx, a, b, op, nin, mask, budget);
+	}
+	return mba_lazy_op_mode (ctx, a, b, op, nin, mask, budget, false);
 }
 
 // Solve scale*x == value modulo 2^width using the inverse of the odd part.
@@ -6350,7 +6464,10 @@ static MBA_NOINLINE ut16 mba_lazy_extract(MbaAlgebra *alg, const MbaStreamValue 
 			while (live) {
 				const unsigned id = 64 * w + r_bits_ctz64 (live);
 				live &= live - 1;
-				mba_lazy_materialize (dense, ctx->tables[id], v->rows[1 + id], rows, width);
+				const ut64 c = v->rows[1 + id] * mba_lazy_frame (v) & alg->mask;
+				if (c) {
+					mba_lazy_materialize (dense, ctx->tables[id], c, rows, width);
+				}
 			}
 		}
 	}
@@ -6534,6 +6651,46 @@ static inline bool mba_lexeme_matches(const MbaLexeme *entry, RStrs token, size_
 	return entry->length == length && !memcmp (entry->text, token.a, length);
 }
 
+// A run of literal scalar factors has no intervening observation of the
+// word. Combine the entire run before touching the symbolic coefficients.
+// Token and work bounds still account for every consumed operation.
+static MBA_NOINLINE bool mba_scale_run(RStrs *input, MbaLexeme *lexemes, ut64 *scale,
+		ut64 mask, int *steps, int *ops, int *budget) {
+	while (input->a < input->b) {
+		const char *p = input->a;
+		if ((*p < '0' || *p > '9') && *p != '-') {
+			break;
+		}
+		const char *end = mba_token_end (p, input->b);
+		if (input->b - end < 3 || end[1] != '*' || end[2] != ',') {
+			break;
+		}
+		const RStrs token = r_strs_new (p, end);
+		const size_t len = end - p;
+		if (!len) {
+			break;
+		}
+		ut64 literal;
+		MbaLexeme *entry = mba_lexeme (lexemes, token, len);
+		if (mba_lexeme_matches (entry, token, len)) {
+			literal = entry->value;
+		} else {
+			if (!mba_parse_number (token, &literal)) {
+				break;
+			}
+			literal &= mask;
+			*entry = (MbaLexeme){ token.a, len, literal };
+		}
+		if ((*steps += 2) > 32768 || --*budget < 0) {
+			return false;
+		}
+		++*ops;
+		*scale = (*scale * literal) & mask;
+		input->a = end + 3;
+	}
+	return true;
+}
+
 static inline bool mba_stream_operator(char c) {
 	return c == '+' || c == '-' || c == '*' || c == '&' || c == '|' || c == '^';
 }
@@ -6699,6 +6856,15 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			continue;
 		}
 		if (semi) {
+			if (lazy && ch == '*' && lazy_ctx->framed && ((*input.a >= '0' && *input.a <= '9') || *input.a == '-')) {
+				MbaStreamValue *form = a->kind == MBA_STREAM_CONST? b: a;
+				MbaStreamValue *factor = form == a? b: a;
+				if (form->kind == MBA_STREAM_LINEAR && form->dense && form->arity >= MBA_LAZY_FRAME_MIN
+						&& factor->kind == MBA_STREAM_CONST
+						&& !mba_scale_run (&input, lexemes, factor->rows, state->mask, &steps, &ops, &budget)) {
+					return NULL;
+				}
+			}
 			if (!(lazy? mba_lazy_op (lazy_ctx, a, b, ch, nin, state->mask, &budget):
 				mba_semi_op (a, b, ch, nin, target->size, state->mask, &budget))) {
 				return NULL;
@@ -6939,7 +7105,7 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 		return NULL;
 	}
 	const int capacity = polynomial || (semi && strlen (expr) >= 1024)? 128: 64;
-	const unsigned rows = lazy? 1 + MBA_LAZY_TABLES + MBA_LAZY_WORDS:
+	const unsigned rows = lazy? MBA_LAZY_META + 2:
 		mode == MBA_STREAM_HYBRID? MBA_HYBRID_COEFS:
 		mode == MBA_STREAM_WORDPOLY? MBA_WORDPOLY_COEFS:
 		polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
@@ -6963,6 +7129,8 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 	if (ctx) {
 		memset (ctx->heads, 0, sizeof (ctx->heads));
 		ctx->count = 0;
+		ctx->framed = false;
+		ctx->scale_work = 0;
 	}
 	RStrBuf *out = lazy && !ctx? NULL: mba_stream_kind (state, target, expr, reg, mode, stack, capacity, retry, ctx);
 	free (ctx);
