@@ -1269,9 +1269,9 @@ static bool test_dfg_mba_lazy_masked(void) {
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	// Cancel a long sum of masked bit-local words in a different order.
-	// The larger case exceeds the sparse-table budget and must retain
-	// the exact dense fallback. Both reach the same one-op result.
-	static const unsigned counts[] = {64, 280};
+	// Larger cases cross the former sorted-form capacity and exercise
+	// the indexed coefficient map without falling back to dense columns.
+	static const unsigned counts[] = {64, 280, 768};
 	RStrBuf *expr = r_strbuf_new (NULL);
 	unsigned t, i, j;
 	for (t = 0; t < R_ARRAY_SIZE (counts); t++) {
@@ -1289,8 +1289,35 @@ static bool test_dfg_mba_lazy_masked(void) {
 		}
 		r_strbuf_append (expr, ",x0,=");
 		mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
-			"exact sparse cancellation and bounded dense fallback");
+			"exact indexed sparse cancellation");
 	}
+	// Both operands are large indexed maps. Exercise storage reuse,
+	// full-map scalar multiplication, subtraction and cancellation.
+	RStrBuf *sum = r_strbuf_new ("0");
+	for (i = 0; i < 600; i++) {
+		const ut64 a = (i + 1) * 0x9e3779b97f4a7c15ULL;
+		const ut64 b = (i + 3) * 0xd1b54a32d192ed03ULL;
+		r_strbuf_appendf (sum, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,%u,*,+", a, b, i + 1);
+	}
+	r_strbuf_set (expr, r_strbuf_get (sum));
+	r_strbuf_append (expr, ",0x8000000000000000,*,");
+	r_strbuf_append (expr, r_strbuf_get (sum));
+	r_strbuf_append (expr, ",0x8000000000000000,*,-,x1,x2,^,+,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"merge and subtract independently scaled large coefficient maps");
+	r_strbuf_free (sum);
+	// More distinct tables than the indexed pool can admit. The
+	// bounded dense fallback must still produce the correct word.
+	r_strbuf_set (expr, "x1,x2,^");
+	for (i = 1; i <= 1040; i++) {
+		r_strbuf_appendf (expr, ",x1,0x%x,&,3,*,+", i);
+	}
+	for (i = 1040; i > 0; i--) {
+		r_strbuf_appendf (expr, ",x1,0x%x,&,0xfffffffffffffffd,*,+", i);
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"preserve exact fallback when the indexed table pool is full");
 	r_strbuf_set (expr, "x1,x2,^");
 	for (i = 0; i < 40; i++) {
 		r_strbuf_append (expr, ",x3,0x123456789abcdef0,^,+,x3,0x123456789abcdef0,^,-1,^,+,1,+");

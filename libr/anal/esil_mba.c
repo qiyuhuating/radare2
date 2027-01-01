@@ -5570,8 +5570,8 @@ static bool mba_semi_op(MbaStreamValue *a, MbaStreamValue *b, char op,
 // weights; materialize the per-bit normalized columns only at extraction.
 // This replaces (rows * width) work per arithmetic token by sparse merging.
 #define MBA_LAZY_ROWS (1U << MBA_SEMI_VARS)
-#define MBA_LAZY_TABLES 512
-#define MBA_LAZY_TERMS 256
+#define MBA_LAZY_TABLES 1024
+#define MBA_LAZY_WORDS (MBA_LAZY_TABLES / 64)
 
 typedef struct {
 	ut64 tables[MBA_LAZY_TABLES][MBA_LAZY_ROWS];
@@ -5605,6 +5605,10 @@ static ut16 mba_lazy_intern(MbaLazyContext *ctx, const ut64 *table) {
 
 static bool mba_lazy_form(MbaLazyContext *ctx, MbaStreamValue *v, ut64 mask) {
 	if (v->kind != MBA_STREAM_BOOL) {
+		if (v->kind == MBA_STREAM_CONST) {
+			v->arity = 0;
+			v->dense = false;
+		}
 		return true;
 	}
 	const ut64 first = v->rows[0];
@@ -5620,6 +5624,8 @@ static bool mba_lazy_form(MbaLazyContext *ctx, MbaStreamValue *v, ut64 mask) {
 	if (constant) {
 		v->kind = MBA_STREAM_CONST;
 		v->rows[0] = first;
+		v->arity = 0;
+		v->dense = false;
 		return true;
 	}
 	const ut16 id = mba_lazy_intern (ctx, table);
@@ -5630,9 +5636,73 @@ static bool mba_lazy_form(MbaLazyContext *ctx, MbaStreamValue *v, ut64 mask) {
 	v->rows[0] = flip? mask: 0;
 	v->rows[1] = id;
 	v->rows[2] = flip? mask: 1;
-	v->arity = 1; // number of sorted table/weight pairs
+	v->arity = 1; // one interned truth table
+	v->dense = false;
 	v->kind = MBA_STREAM_LINEAR;
 	return true;
+}
+
+// Inline singleton forms dominate ordinary expressions. Promote larger
+// sums to a direct table-indexed accumulator with a live-slot bitmap.
+// Coefficients of inactive slots need not be initialized.
+static inline ut64 *mba_lazy_bits(const MbaStreamValue *v) {
+	return v->rows + 1 + MBA_LAZY_TABLES;
+}
+
+static void mba_lazy_promote(MbaStreamValue *v) {
+	const unsigned id = v->rows[1] - 1;
+	const ut64 c = v->rows[2];
+	ut64 *bits = mba_lazy_bits (v);
+	memset (bits, 0, MBA_LAZY_WORDS * sizeof (ut64));
+	bits[id >> 6] = 1ULL << (id & 63);
+	v->rows[1 + id] = c;
+	v->dense = true;
+}
+
+static inline void mba_lazy_update(MbaStreamValue *v, unsigned id, ut64 c, ut64 mask) {
+	ut64 *bits = mba_lazy_bits (v) + (id >> 6);
+	const ut64 bit = 1ULL << (id & 63);
+	ut64 *weight = &v->rows[1 + id];
+	if (*bits & bit) {
+		*weight = (*weight + c) & mask;
+		if (!*weight) {
+			*bits ^= bit;
+			v->arity--;
+		}
+	} else if (c) {
+		*weight = c;
+		*bits |= bit;
+		v->arity++;
+	}
+}
+
+static void mba_lazy_scale(MbaStreamValue *v, ut64 k, ut64 mask) {
+	if (!v->dense) {
+		v->rows[2] = (v->rows[2] * k) & mask;
+		v->arity = !!v->rows[2];
+		return;
+	}
+	unsigned w;
+	for (w = 0; w < MBA_LAZY_WORDS; w++) {
+		ut64 *bits = mba_lazy_bits (v) + w;
+		ut64 live = *bits;
+		while (live) {
+			const unsigned j = r_bits_ctz64 (live);
+			live &= live - 1;
+			ut64 *weight = &v->rows[1 + 64 * w + j];
+			*weight = (*weight * k) & mask;
+			if (!*weight) {
+				*bits ^= 1ULL << j;
+				v->arity--;
+			}
+		}
+	}
+}
+
+static inline void mba_lazy_swap(MbaStreamValue *a, MbaStreamValue *b) {
+	const MbaStreamValue tmp = *a;
+	*a = *b;
+	*b = tmp;
 }
 
 static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *b, char op, unsigned nin, ut64 mask, int *budget) {
@@ -5643,125 +5713,81 @@ static bool mba_lazy_op(MbaLazyContext *ctx, MbaStreamValue *a, MbaStreamValue *
 		mba_semi_bitwise (a, b, op, nin);
 		return true;
 	}
-
 	if (!mba_lazy_form (ctx, a, mask) || !mba_lazy_form (ctx, b, mask)) {
 		return false;
 	}
 	const unsigned na = a->kind == MBA_STREAM_CONST? 0: a->arity;
 	const unsigned nb = b->kind == MBA_STREAM_CONST? 0: b->arity;
 	const ut64 x = a->rows[0], y = b->rows[0];
-	if ((*budget -= na + nb + 1) < 0) {
-		return false;
-	}
 	if (op == '*') {
 		if (na && nb) {
 			return false;
 		}
-		const MbaStreamValue *v = na? a: b;
-		const unsigned count = na? na: nb;
 		const ut64 k = na? y: x;
+		if (nb) {
+			mba_lazy_swap (a, b);
+		}
+		if ((*budget -= k == 1 || !k? 1: na + nb + 1) < 0) {
+			return false;
+		}
 		if (!k) {
-			a->kind = MBA_STREAM_CONST;
-			a->rows[0] = 0;
 			a->arity = 0;
-			return true;
-		}
-		if (k == 1) {
-			if (v != a) {
-				memcpy (a->rows, v->rows, (1 + 2 * count) * sizeof (ut64));
-			}
-			a->arity = count;
-			a->kind = count? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
-			return true;
-		}
-		unsigned i, used = 0;
-		for (i = 0; i < count; i++) {
-			const ut64 c = (k * v->rows[2 + 2 * i]) & mask;
-			if (c) {
-				a->rows[1 + 2 * used] = v->rows[1 + 2 * i];
-				a->rows[2 + 2 * used++] = c;
-			}
+		} else if (k != 1 && (na || nb)) {
+			mba_lazy_scale (a, k, mask);
 		}
 		a->rows[0] = (x * y) & mask;
-		a->arity = used;
-		a->kind = used? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+		a->kind = (na || nb) && a->arity? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
 		return true;
 	}
-	// A long sum most often adds just one weighted table. Updating the
-	// sorted sparse form in place avoids copying its entire prefix.
-	if (!na) {
-		memcpy (a->rows + 1, b->rows + 1, 2 * nb * sizeof (ut64));
-		a->rows[0] = (y + (op == '-'? 0 - x: x)) & mask;
-		a->arity = nb;
-		a->kind = nb? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+	// Reuse the larger operand's storage rather than copying its prefix.
+	// ESIL subtraction is b-a; swapping decides which side to negate.
+	const bool swap = nb > na;
+	if (swap) {
+		mba_lazy_swap (a, b);
+	}
+	const unsigned large = swap? nb: na, small = swap? na: nb;
+	const bool neglarge = op == '-' && !swap;
+	const bool negsmall = op == '-' && swap;
+	if ((*budget -= 1 + small + (neglarge? large: 0)) < 0) {
+		return false;
+	}
+	const ut64 constant = (y + (op == '-'? 0 - x: x)) & mask;
+	if (!large) {
+		a->rows[0] = constant;
+		a->kind = MBA_STREAM_CONST;
 		return true;
 	}
-	if (op == '+' && nb <= 1) {
-		unsigned used = na;
-		if (nb) {
-			const ut64 id = b->rows[1];
-			unsigned lo = 0, hi = na;
-			while (lo < hi) {
-				const unsigned mid = lo + (hi - lo) / 2;
-				if (a->rows[1 + 2 * mid] < id) {
-					lo = mid + 1;
-				} else {
-					hi = mid;
-				}
+	if (neglarge) {
+		mba_lazy_scale (a, mask, mask);
+	}
+	if (small) {
+		if (!a->dense && !b->dense && a->rows[1] == b->rows[1]) {
+			const ut64 c = b->rows[2];
+			a->rows[2] = (a->rows[2] + (negsmall? 0 - c: c)) & mask;
+			a->arity = !!a->rows[2];
+		} else {
+			if (!a->dense) {
+				mba_lazy_promote (a);
 			}
-			if (lo < na && a->rows[1 + 2 * lo] == id) {
-				const ut64 c = (a->rows[2 + 2 * lo] + b->rows[2]) & mask;
-				if (c) {
-					a->rows[2 + 2 * lo] = c;
-				} else {
-					used--;
-					memmove (a->rows + 1 + 2 * lo, a->rows + 3 + 2 * lo,
-						2 * (na - lo - 1) * sizeof (ut64));
-				}
+			if (!b->dense) {
+				const ut64 c = b->rows[2];
+				mba_lazy_update (a, b->rows[1] - 1, (negsmall? 0 - c: c) & mask, mask);
 			} else {
-				if (na == MBA_LAZY_TERMS) {
-					return false;
+				unsigned w;
+				for (w = 0; w < MBA_LAZY_WORDS; w++) {
+					ut64 live = mba_lazy_bits (b)[w];
+					while (live) {
+						const unsigned id = 64 * w + r_bits_ctz64 (live);
+						live &= live - 1;
+						const ut64 c = b->rows[1 + id];
+						mba_lazy_update (a, id, (negsmall? 0 - c: c) & mask, mask);
+					}
 				}
-				memmove (a->rows + 3 + 2 * lo, a->rows + 1 + 2 * lo,
-					2 * (na - lo) * sizeof (ut64));
-				a->rows[1 + 2 * lo] = id;
-				a->rows[2 + 2 * lo] = b->rows[2];
-				used++;
 			}
 		}
-		a->rows[0] = (x + y) & mask;
-		a->arity = used;
-		a->kind = used? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
-		return true;
 	}
-	// Merge sorted table identities. Arithmetic is b +/- a in ESIL.
-	ut64 tmp[2 * MBA_LAZY_TERMS];
-	unsigned i = 0, j = 0, used = 0;
-	while (i < na || j < nb) {
-		const ut64 ai = i < na? a->rows[1 + 2 * i]: UT64_MAX;
-		const ut64 bj = j < nb? b->rows[1 + 2 * j]: UT64_MAX;
-		const ut64 id = R_MIN (ai, bj);
-		ut64 c = 0;
-		if (ai == id) {
-			c = a->rows[2 + 2 * i++];
-			c = op == '-'? 0 - c: c;
-		}
-		if (bj == id) {
-			c += b->rows[2 + 2 * j++];
-		}
-		c &= mask;
-		if (c) {
-			if (used == MBA_LAZY_TERMS) {
-				return false;
-			}
-			tmp[2 * used] = id;
-			tmp[2 * used++ + 1] = c;
-		}
-	}
-	memcpy (a->rows + 1, tmp, 2 * used * sizeof (ut64));
-	a->rows[0] = (y + (op == '-'? 0 - x: x)) & mask;
-	a->arity = used;
-	a->kind = used? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
+	a->rows[0] = constant;
+	a->kind = a->arity? MBA_STREAM_LINEAR: MBA_STREAM_CONST;
 	return true;
 }
 
@@ -6288,6 +6314,24 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 	return id;
 }
 
+static void mba_lazy_materialize(ut64 *dense, const ut64 *table, ut64 c, unsigned rows, unsigned width) {
+	const ut64 base = table[0];
+	dense[0] += c * base;
+	unsigned r;
+	for (r = 1; r < rows; r++) {
+		ut64 pos = table[r] & ~base, neg = base & ~table[r];
+		ut64 *dst = &dense[1 + (r - 1) * width];
+		while (pos) {
+			dst[r_bits_ctz64 (pos)] += c;
+			pos &= pos - 1;
+		}
+		while (neg) {
+			dst[r_bits_ctz64 (neg)] -= c;
+			neg &= neg - 1;
+		}
+	}
+}
+
 static MBA_NOINLINE ut16 mba_lazy_extract(MbaAlgebra *alg, const MbaStreamValue *v,
 		unsigned nin, unsigned width, const MbaLazyContext *ctx) {
 	if (v->kind != MBA_STREAM_LINEAR) {
@@ -6297,22 +6341,16 @@ static MBA_NOINLINE ut16 mba_lazy_extract(MbaAlgebra *alg, const MbaStreamValue 
 	}
 	ut64 dense[1 + (MBA_LAZY_ROWS - 1) * 64] = {v->rows[0]};
 	const unsigned rows = 1U << nin;
-	unsigned i;
-	for (i = 0; i < v->arity; i++) {
-		const ut64 *table = ctx->tables[v->rows[1 + 2 * i] - 1];
-		const ut64 c = v->rows[2 + 2 * i], base = table[0];
-		dense[0] += c * base;
-		unsigned r;
-		for (r = 1; r < rows; r++) {
-			ut64 pos = table[r] & ~base, neg = base & ~table[r];
-			ut64 *dst = &dense[1 + (r - 1) * width];
-			while (pos) {
-				dst[r_bits_ctz64 (pos)] += c;
-				pos &= pos - 1;
-			}
-			while (neg) {
-				dst[r_bits_ctz64 (neg)] -= c;
-				neg &= neg - 1;
+	if (!v->dense) {
+		mba_lazy_materialize (dense, ctx->tables[v->rows[1] - 1], v->rows[2], rows, width);
+	} else {
+		unsigned w;
+		for (w = 0; w < MBA_LAZY_WORDS; w++) {
+			ut64 live = mba_lazy_bits (v)[w];
+			while (live) {
+				const unsigned id = 64 * w + r_bits_ctz64 (live);
+				live &= live - 1;
+				mba_lazy_materialize (dense, ctx->tables[id], v->rows[1 + id], rows, width);
 			}
 		}
 	}
@@ -6901,7 +6939,7 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, c
 		return NULL;
 	}
 	const int capacity = polynomial || (semi && strlen (expr) >= 1024)? 128: 64;
-	const unsigned rows = lazy? 1 + 2 * MBA_LAZY_TERMS:
+	const unsigned rows = lazy? 1 + MBA_LAZY_TABLES + MBA_LAZY_WORDS:
 		mode == MBA_STREAM_HYBRID? MBA_HYBRID_COEFS:
 		mode == MBA_STREAM_WORDPOLY? MBA_WORDPOLY_COEFS:
 		polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
