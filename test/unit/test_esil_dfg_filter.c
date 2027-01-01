@@ -389,7 +389,7 @@ static bool test_dfg_mba_semilinear(void) {
 		{ "x1,0x123456789abcdef0,^,1111,*", "x1,0x123456789abcdef0,^,0x457,*,x0,=" },
 		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
 		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
-		{ "x1,x2,+,0x123456789abcdef0,&", NULL },
+		{ "x1,x2,+,0x123456789abcdef0,&", "x1,x2,+,0x123456789abcdef0,&,x0,=" },
 		{ "x1,0x457,|,1111,*", "x1,0x457,|,0x457,*,x0,=" },
 	};
 	// Add a masked Boolean zero using the identity OR + AND = a + b.
@@ -409,7 +409,7 @@ static bool test_dfg_mba_semilinear(void) {
 		}
 		r_strbuf_append (expr, ",x0,=");
 		const char *input = r_strbuf_get (expr);
-		mu_assert_true (filter_is (anal, input, "x0", cases[i].expected? cases[i].expected: input), "exact masked profiles or conservative carry fallback");
+		mu_assert_true (filter_is (anal, input, "x0", cases[i].expected), "exact masked profiles including opaque carries");
 	}
 	r_anal_use (anal, "x86");
 	r_anal_set_bits (anal, 64);
@@ -945,6 +945,39 @@ static bool test_dfg_mba_projection_effects(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_lifted_words(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	const char *expr = "x1,x2,+,x3,=,x3,x4,|,x3,x4,&,*,x3,-1,^,x4,&,x4,-1,^,x3,&,*,+,x0,=";
+	const char *expected = "x1,x2,+,x4,*,x0,=";
+	mu_assert_true (filter_is (anal, expr, "x0", expected), "carry word shared by both nonlinear products");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned i, j;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+			r_reg_setv (anal->reg, "x1", values[i]);
+			r_reg_setv (anal->reg, "x2", 1);
+			r_reg_setv (anal->reg, "x4", values[j]);
+			mu_assert_true (r_esil_parse (esil, expr), expr);
+			const ut64 result = r_reg_getv (anal->reg, "x0");
+			mu_assert_eq (result, (values[i] + 1) * values[j], expr);
+			r_reg_setv (anal->reg, "x0", ~result);
+			mu_assert_true (r_esil_parse (esil, expected), expected);
+			mu_assert_eq (r_reg_getv (anal->reg, "x0"), result, expected);
+			mu_assert_eq (esil->stackptr, 0, expr);
+		}
+	}
+	r_esil_free (esil);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -976,14 +1009,21 @@ static bool test_dfg_mba_long_projection(void) {
 	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
-	r_strbuf_append (expr, "x1,?{,2,x0,=,}{,3,x0,=,}");
-	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "do not project unbounded branch");
+	suffix = "x1,?{,2,x0,=,}{,3,x0,=,}";
+	r_strbuf_append (expr, suffix);
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "keep both arms of a live branch");
+	r_strbuf_append (expr, ",x1,?{,x2,}{,x3,},x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,?{,x2,}{,x3,},x0,="), "drop dead branch before a stack select");
+	r_strbuf_append (expr, ",x1,?{,1,?{,x2,[8],x0,=,},}{,3,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "preserve conditional memory inside a constant arm");
 	r_strbuf_set (expr, "");
 	for (i = 0; i < 1363; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	r_strbuf_append (expr, "x1,x0,=,x0,x0,^,x0,=");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "preserve traces beyond projection cap");
+	r_strbuf_append (expr, ",x1,?{,2,x0,=,}{,3,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "do not project unbounded branch");
 	r_strbuf_set (expr, "");
 	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
@@ -1018,6 +1058,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_stream);
 	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_machine_cone);
+	mu_run_test (test_dfg_mba_lifted_words);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);

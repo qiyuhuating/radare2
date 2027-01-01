@@ -55,6 +55,7 @@ typedef struct {
 	const RRegSet *gprs;
 	MbaReg regs[MBA_REGS];
 	ut32 keys[MBA_REGS];
+	ut64 occupied;
 	ut8 reg_index[1 << MBA_REG_BITS];
 	MbaStep *trace;
 	int nsteps, trace_cap, packed;
@@ -123,9 +124,21 @@ static MbaReg *mba_add_reg(MbaState *state, RStrs name, size_t len, unsigned pos
 	slot->length = len;
 	const ut64 current = 1ULL << (state->nregs - 1);
 	slot->covers = current;
+	if (ri->offset < 0) {
+		return slot;
+	}
+	// A register touches at most two 64-bit lanes. Hash collisions
+	// only trigger the exact overlap check below.
+	const ut64 lanes = (1ULL << ((ri->offset >> 6) & 63))
+		| (1ULL << ((((ut64)ri->offset + ri->size - 1) >> 6) & 63));
+	const bool disjoint = !(state->occupied & lanes);
+	state->occupied |= lanes;
+	if (disjoint) {
+		return slot;
+	}
 	for (i = 0; i < state->nregs - 1; i++) {
 		MbaReg *other = &state->regs[i];
-		if (ri->offset >= 0 && other->item->offset >= 0 && mba_overlap (ri, other->item)) {
+		if (other->item->offset >= 0 && mba_overlap (ri, other->item)) {
 			const ut64 bit = 1ULL << i;
 			other->overlaps |= current;
 			slot->overlaps |= bit;
@@ -334,6 +347,7 @@ typedef struct {
 	ut16 nnodes, natoms;
 	int budget;
 	bool failed;
+	bool lift, boundary;
 } MbaAlgebra;
 
 // Intern by structural equality. Hashes only select the chain to search.
@@ -439,6 +453,7 @@ static MbaTerm mba_column(MbaAlgebra *alg, const MbaForm *p, int i) {
 // Column product distributes only over forms proved bit-local. Union of
 // factors is idempotent here; it is NOT idempotent in a word product.
 static void mba_intersect(MbaAlgebra *alg, MbaForm *p, const MbaForm *a, const MbaForm *b, ut64 scale) {
+	alg->boundary |= !a->columns || !b->columns;
 	const int na = a->columns? a->count + !!a->constant: 1;
 	const int nb = b->columns? b->count + !!b->constant: 1;
 	alg->budget -= na * nb;
@@ -1122,15 +1137,19 @@ static ut16 mba_guarded_congruence(const MbaState *state, int ops) {
 	return 0;
 }
 
-static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *demand) {
+// In the lifted basis the additive and intersection parts of OR/XOR
+// must use the same word coordinates, including any propagated carries.
+static void mba_add_column(MbaAlgebra *alg, MbaForm *sum, const MbaForm *src) {
+	if (alg->lift && !src->columns) {
+		mba_accumulate (alg, sum, mba_column (alg, src, 0));
+	} else {
+		mba_add_form (alg, sum, src, 1);
+	}
+}
+
+static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need) {
 	MbaForm forms[MBA_NODES];
 	forms[0] = (MbaForm){0};
-	ut64 local_need[MBA_NODES];
-	if (!demand) {
-		memset (local_need, 0, sizeof (local_need));
-		mba_demand (state, local_need, root);
-	}
-	const ut64 *need = demand? demand: local_need;
 	bool unrestricted = false;
 	int i, used = 0;
 	for (i = 1; i <= root; i++) {
@@ -1211,10 +1230,10 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 				if (a->best == b->best) {
 					break;
 				}
-				mba_add_form (alg, &p, a, 1);
-				mba_add_form (alg, &p, b, 1);
+				mba_add_column (alg, &p, a);
+				mba_add_column (alg, &p, b);
 				mba_intersect (alg, &p, a, b, op == '|'? UT64_MAX: UT64_MAX - 1);
-				p.columns = a->columns && b->columns;
+				p.columns = alg->lift || (a->columns && b->columns);
 				break;
 			default:
 				return 0;
@@ -1226,6 +1245,12 @@ static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live,
 			// Keep bit-local expansions intact: their coefficients also encode columns.
 			if (join && (op == '+' || op == '-' || op == '*')) {
 				p.constant &= UT64_MAX >> r_bits_clz64 (need[i]);
+			}
+			// An arithmetic island may have reduced to a conjunction or
+			// its bitwise complement. Recover column locality at this cut.
+			if (alg->lift && p.count == 1 && !p.columns) {
+				const ut64 c = alg->terms[p.first].coefficient;
+				p.columns = (!p.constant && c == 1) || (p.constant == alg->mask && c == alg->mask);
 			}
 			p.columns |= !p.count;
 			p.best = mba_extract (alg, &p, raw);
@@ -1577,9 +1602,13 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 	if (!join && inputs <= MBA_PACKED_INPUTS && ops >= MBA_PACKED_MIN_OPS) {
 		id = mba_packed (&alg, state, live, root, inputs);
 	}
+	ut64 need[MBA_NODES];
 	if (!id && !alg.failed) {
-		id = mba_sparse (&alg, state, live, root, join, NULL);
+		memset (need, 0, sizeof (need));
+		mba_demand (state, need, root);
+		id = mba_sparse (&alg, state, live, root, join, need);
 	}
+	const bool lift = alg.boundary && !join && !state->guarded;
 	if (masked && !join && !state->guarded && inputs <= 4 && ops >= 3 && (!id || alg.failed || alg.nodes[id].cost > 1)) {
 		MbaAlgebra trial;
 		const ut16 next = mba_dag_semilinear (&trial, state, root, terms);
@@ -1605,6 +1634,17 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		const bool reduced = id && !alg.failed;
 		const ut16 next = mba_known_reduce (&trial, reduced? alg.nodes: state->nodes, reduced? id: root, state->mask, terms, state->budget);
 		if (next && !trial.failed && (!reduced || trial.nodes[next].cost < alg.nodes[id].cost)) {
+			alg = trial;
+			id = next;
+		}
+	}
+	// Try a second basis only at a word/column boundary. Compare
+	// against the fully reduced first result, not its intermediate form.
+	if (lift && (!id || alg.failed || alg.nodes[id].cost > 1)) {
+		MbaAlgebra trial = { .terms = terms, .mask = state->mask, .nnodes = 1, .budget = state->budget, .lift = true };
+		trial.nodes[0].cost = UT8_MAX;
+		const ut16 next = mba_sparse (&trial, state, live, root, false, need);
+		if (next && !trial.failed && (!id || alg.failed || trial.nodes[next].cost < alg.nodes[id].cost)) {
 			alg = trial;
 			id = next;
 		}
@@ -1819,6 +1859,7 @@ static bool mba_guard(MbaState *state, MbaOperand guard, ut64 *value) {
 typedef struct {
 	ut64 sources;
 	bool skip;
+	bool joined;
 	bool seen_else;
 	bool conditional;
 	ut8 outputs;
@@ -1831,10 +1872,14 @@ static inline bool mba_flag_index(char ch) {
 	return ch == 'c' || ch == 'b' || ch == 'o' || ch == 's';
 }
 
+static inline int mba_steps(const MbaState *state) {
+	return state->nsteps + state->packed;
+}
+
 // Fuse stack-neutral weak writes at depth zero. Longer names and values
 // still go through the regular parser.
-static inline const char *mba_weak(MbaState *state, const char *p, const char *end) {
-	while (end - p >= 7 && state->nsteps < state->trace_cap) {
+static inline const char *mba_weak(MbaState *state, const char *p, const char *end, bool dag) {
+	while (end - p >= 7 && mba_steps (state) + 4 <= state->trace_cap) {
 		const char *start = p;
 		bool flag = *p == '$';
 		const char *dst;
@@ -1862,12 +1907,15 @@ static inline const char *mba_weak(MbaState *state, const char *p, const char *e
 			break;
 		}
 		MbaReg *slot = mba_reg (state, r_strs_new (dst, dst + 2));
-		if (!slot || slot->item->offset < 0) {
+		if (!slot || slot->item->offset < 0 || (dag && mba_word (state, slot->item))) {
 			break;
 		}
 		MbaStep *step = &state->trace[state->nsteps++];
 		*step = (MbaStep){ .token = start, .length = dst + 5 - start, .dst = slot - state->regs,
 			.effect = flag? MBA_WEAK_FLAG: MBA_WEAK };
+		if (dag) {
+			mba_write (state, slot, 0, false);
+		}
 		state->packed += count - 1;
 		p = dst + 5 + (dst[5] == ',');
 	}
@@ -1894,13 +1942,18 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 	const bool project = mode != MBA_DAG;
 	const bool linear = mode == MBA_TRACE;
 	MbaOperand stack[MBA_STACK];
+	state->packed = 0;
 	int depth = 0, level = 0, last_write = 0;
 	MbaScope scopes[MBA_STACK + 1] = {0};
 	// As in r_esil_parse, most tokens are only one to three bytes.
 	const char *p = expr;
 	while (*p && !state->incomplete) {
-		if (linear && !depth && !scopes[level].skip && (*p == '$' || (*p >= '0' && *p <= '9'))) {
-			p = mba_weak (state, p, end);
+		if (!depth && !scopes[level].skip && (*p == '$' || (*p >= '0' && *p <= '9'))) {
+			const char *next = mba_weak (state, p, end, !project);
+			if (mode == MBA_JOIN && next != p) {
+				last_write = state->nsteps;
+			}
+			p = next;
 			if (!*p) {
 				break;
 			}
@@ -1923,8 +1976,10 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 				return 0;
 			}
 			state->guarded = true;
-			if (mode == MBA_JOIN) {
-				if (depth != 1 || state->nsteps == state->trace_cap) {
+			// Join unknown tests in the trace itself. A literal test still
+			// removes its untaken arm without consuming a join slot.
+			if (mode == MBA_JOIN || (linear && !scopes[level].skip && depth && !stack[depth - 1].constant)) {
+				if (depth != 1 || mba_steps (state) == state->trace_cap) {
 					return 0;
 				}
 				const MbaOperand guard = stack[--depth];
@@ -1934,7 +1989,7 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 				// establishes a nonzero divisor on the corresponding arm.
 				const bool inverted = guard.inverted && state->nsteps >= 2
 					&& *state->trace[state->nsteps - 2].token == '!';
-				scopes[++level] = (MbaScope){ .start = state->nsteps,
+				scopes[++level] = (MbaScope){ .start = state->nsteps, .conditional = true, .joined = true,
 					.tested = inverted? guard.inverted: guard.reg, .inverted = inverted };
 				continue;
 			}
@@ -1946,15 +2001,11 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 				}
 				ut64 value;
 				const MbaOperand guard = stack[--depth];
-				if (state->nsteps == state->trace_cap) {
+				if (mba_steps (state) == state->trace_cap) {
 					return 0;
 				}
 				MbaStep *step = &state->trace[state->nsteps++];
 				if (linear) {
-					// Only stack constants can select an arm without a register DAG.
-					if (!guard.constant) {
-						return 0;
-					}
 					*step = (MbaStep){ .effect = MBA_POP };
 					skip = !guard.literal;
 				} else if (mba_guard (state, guard, &value)) {
@@ -1985,16 +2036,17 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 					skip = choices & (1U << branch);
 				}
 			}
-			scopes[++level] = (MbaScope){ .skip = skip, .conditional = conditional };
+			const bool joined = scopes[level].joined;
+			scopes[++level] = (MbaScope){ .skip = skip, .conditional = conditional, .joined = joined };
 			continue;
 		}
 		if (ch == '}') {
 			if (!level) {
 				return 0;
 			}
-			if (mode == MBA_JOIN) {
+			if (project && scopes[level].conditional) {
 				MbaScope *scope = &scopes[level];
-				if (state->nsteps == state->trace_cap || depth > 1) {
+				if (mba_steps (state) == state->trace_cap || depth > 1) {
 					return 0;
 				}
 				if (len == 1 && depth == scope->outputs) {
@@ -2019,7 +2071,7 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 			}
 			if (len == 1) {
 				if (scopes[level].conditional) {
-					if (state->nsteps == state->trace_cap) {
+					if (mba_steps (state) == state->trace_cap) {
 						return 0;
 					}
 					state->partial |= depth != 0;
@@ -2042,7 +2094,7 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 		if (scopes[level].skip) {
 			continue;
 		}
-		if (state->nsteps == state->trace_cap) {
+		if (mba_steps (state) == state->trace_cap) {
 			return 0;
 		}
 		MbaStep *step = &state->trace[state->nsteps++];
@@ -2197,7 +2249,7 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_path(MbaState *state, MbaReg *tar
 		if ((load || store || update) && token.b[-1] == ']' && mba_width (token.b[-2], update)) {
 			state->memory = true;
 			// Never merge memory effects inside alternative arms.
-			if ((mode == MBA_JOIN && level) || (!project && state->partial) || depth < (load? 1: 2)) {
+			if (scopes[level].joined || (!project && state->partial) || depth < (load? 1: 2)) {
 				return 0;
 			}
 			step->reads = mba_source (stack[depth - 1]);
@@ -2328,7 +2380,7 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 	if (state->partial || (state->nguards && state->npaths)) {
 		state->nsteps = 0;
 		state->complete = false;
-		mba_path (state, state->regs, expr, NULL, 0, MBA_JOIN);
+		mba_path (state, state->regs, expr, expr + strlen (expr), 0, MBA_JOIN);
 	}
 	if (!state->complete) {
 		return r_strbuf_new (expr);
@@ -2518,7 +2570,9 @@ static RStrBuf *mba_fallback(MbaState *state, const char *expr) {
 // term per intermediate. The stack carries whole-word signatures, and
 // bitwise operations are admitted only on bit-local Boolean values.
 #define MBA_POLY_SIDE 16
-typedef enum { MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY } MbaStreamKind;
+typedef enum {
+	MBA_STREAM_CONST, MBA_STREAM_BOOL, MBA_STREAM_LINEAR, MBA_STREAM_POLY, MBA_STREAM_MASKED, MBA_STREAM_DAG
+} MbaStreamKind;
 typedef struct {
 	ut64 *rows;
 	MbaStreamKind kind;
@@ -3162,6 +3216,8 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 // reach only constants and bit-local words; work in the modular word ring.
 static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root, MbaTerm *terms) {
 	bool live[MBA_NODES] = {0};
+	bool island[MBA_NODES] = {0};
+	int prefix = 0;
 	ut8 kind[MBA_NODES];
 	unsigned nin = 0;
 	bool masked = false;
@@ -3178,7 +3234,7 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 			kind[i] = MBA_STREAM_CONST;
 			continue; // Folded constants have no semantic dependencies.
 		}
-		if (n->op == 'i') {
+		if (n->op == 'i' || island[i]) {
 			if (++nin > MBA_SEMI_VARS) {
 				return 0;
 			}
@@ -3190,14 +3246,25 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 		}
 		const MbaNode *a = &state->nodes[n->a], *b = &state->nodes[n->b];
 		switch (n->op) {
-		case '&': case '|': case '^':
-			if (!strchr ("ni&|^", a->op) || !strchr ("ni&|^", b->op)) {
-				return 0;
+		case '&': case '|': case '^': {
+			// Cut only materialized words. The outer identity holds for
+			// arbitrary values, including carries from the original producer.
+			ut16 child = n->a;
+			int side;
+			for (side = 0; side < 2; side++, child = n->b) {
+				if (!strchr ("ni&|^", state->nodes[child].op)) {
+					if (!(state->writes[child] & MBA_TEMPORARY) || state->nodes[child].cost != 1) {
+						return 0;
+					}
+					island[child] = true;
+					prefix = R_MAX (prefix, child);
+				}
 			}
 			masked |= (a->op == 'n' && (a->literal & state->mask) && (a->literal & state->mask) != state->mask)
 				|| (b->op == 'n' && (b->literal & state->mask) && (b->literal & state->mask) != state->mask);
 			kind[i] = MBA_STREAM_BOOL;
 			break;
+		}
 		case '*':
 			if (a->op != 'n' && b->op != 'n') {
 				return 0;
@@ -3224,6 +3291,10 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 	}
 	*alg = (MbaAlgebra){ .terms = terms, .mask = state->mask, .nnodes = 1, .budget = state->budget };
 	alg->nodes[0].cost = UT8_MAX;
+	if (prefix) {
+		memcpy (alg->nodes + 1, state->nodes + 1, prefix * sizeof (MbaNode));
+		alg->nnodes = prefix + 1;
+	}
 	const unsigned rows = 1U << nin, width = state->bits;
 	ut64 values[MBA_NODES][1 << MBA_SEMI_VARS];
 	unsigned atom = 0;
@@ -3237,9 +3308,13 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 			for (r = 0; r < rows; r++) {
 				values[i][r] = n->literal & state->mask;
 			}
-		} else if (n->op == 'i') {
-			alg->atoms[alg->natoms++] = alg->nnodes;
-			alg->nodes[alg->nnodes++] = *n;
+		} else if (n->op == 'i' || island[i]) {
+			if (i <= prefix) {
+				alg->atoms[alg->natoms++] = i;
+			} else {
+				alg->atoms[alg->natoms++] = alg->nnodes;
+				alg->nodes[alg->nnodes++] = *n;
+			}
 			unsigned r;
 			for (r = 0; r < rows; r++) {
 				values[i][r] = (r & (1U << atom))? state->mask: 0;
@@ -3294,12 +3369,19 @@ static ut16 mba_dag_semilinear(MbaAlgebra *alg, const MbaState *state, ut16 root
 	return mba_semi_extract (alg, &value, nin, width);
 }
 
-static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, bool polynomial, bool semi, MbaStreamValue *stack, int capacity) {
+static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, MbaStreamKind mode, MbaStreamValue *stack, int capacity) {
 	if (state->zero_extend || (target->size != 32 && target->size != 64)) {
 		return NULL;
 	}
 	// No mutation of the caller's graph or register discovery order on failure.
 	MbaState scratch = { .gprs = state->gprs, .bits = target->size, .mask = state->mask };
+	MbaTerm terms[MBA_TERMS];
+	MbaAlgebra alg = { .terms = terms, .mask = state->mask, .nnodes = 1, .budget = MBA_PRODUCTS };
+	alg.nodes[0].cost = UT8_MAX;
+	const bool polynomial = mode == MBA_STREAM_POLY;
+	const bool semi = mode == MBA_STREAM_MASKED;
+	const bool dag = mode == MBA_STREAM_DAG;
+	bool masked = false;
 	MbaReg *inputs[MBA_PACKED_INPUTS];
 	static const ut64 columns[] = {
 		0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
@@ -3339,7 +3421,16 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 				inputs[nin++] = slot;
 			}
 			MbaStreamValue *v = &stack[depth++];
-			if (polynomial) {
+			if (dag) {
+				if (!slot->initial) {
+					if (alg.nnodes == MBA_NODES) {
+						return NULL;
+					}
+					slot->initial = alg.nnodes++;
+					alg.nodes[slot->initial] = (MbaNode){ .op = 'i', .input = slot->item->name };
+				}
+				v->rows[0] = slot->initial;
+			} else if (polynomial) {
 				v->kind = MBA_STREAM_POLY;
 				v->degree[0] = j == 0;
 				v->degree[1] = j == 1;
@@ -3368,8 +3459,10 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			if (error || strchr ("uUlL", r_strs_lastch (token)) || depth == capacity) {
 				return NULL;
 			}
+			const ut64 literal = (negative? 0 - n: n) & state->mask;
+			masked |= dag && literal && literal != state->mask;
 			stack[depth].kind = MBA_STREAM_CONST;
-			stack[depth++].rows[0] = (negative? 0 - n: n) & state->mask;
+			stack[depth++].rows[0] = dag? mba_number (&alg, literal): literal;
 			continue;
 		}
 		if (depth < 2 || len != 1 || !strchr ("+-*&|^", ch)) {
@@ -3378,6 +3471,19 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 		MbaStreamValue *b = &stack[--depth], *a = &stack[depth - 1];
 		const ut64 x = a->rows[0], y = b->rows[0];
 		ops++;
+		if (dag) {
+			ut64 folded;
+			if (alg.nodes[x].op == 'n' && alg.nodes[y].op == 'n'
+					&& mba_eval (ch, alg.nodes[x].literal, alg.nodes[y].literal, &folded)) {
+				a->rows[0] = mba_number (&alg, folded);
+			} else {
+				a->rows[0] = mba_intern (&alg, ch, x, y, 0);
+			}
+			if (alg.failed) {
+				return NULL;
+			}
+			continue;
+		}
 		if (a->kind == MBA_STREAM_CONST && b->kind == MBA_STREAM_CONST) {
 			if (!mba_eval (ch, x, y, &a->rows[0])) {
 				return NULL;
@@ -3433,6 +3539,19 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	}
 	if (!r_strs_equals_str (input, "=") || depth != 1 || ops < 2) {
 		return NULL;
+	}
+	if (dag) {
+		// Repeated subexpressions share one definition even when their
+		// expanded trees would overflow the instruction replay budget.
+		if (alg.failed) {
+			return NULL;
+		}
+		scratch.nnodes = alg.nnodes;
+		scratch.budget = MBA_PRODUCTS;
+		memcpy (scratch.nodes, alg.nodes, alg.nnodes * sizeof (MbaNode));
+		bool live[MBA_NODES];
+		memset (live, 1, scratch.nnodes * sizeof (bool));
+		return mba_solve (&scratch, live, stack[0].rows[0], nin, R_MIN (ops, UT8_MAX), false, reg, false, masked);
 	}
 	ut64 coef[MBA_POLY_SIDE * MBA_POLY_SIDE] = {0};
 	const unsigned rows = 1U << nin;
@@ -3498,9 +3617,6 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 			}
 		}
 	}
-	MbaTerm terms[MBA_TERMS];
-	MbaAlgebra alg = { .terms = terms, .mask = state->mask, .nnodes = 1, .budget = MBA_PRODUCTS };
-	alg.nodes[0].cost = UT8_MAX;
 	int i;
 	for (i = 0; i < nin; i++) {
 		alg.atoms[alg.natoms++] = alg.nnodes;
@@ -3556,14 +3672,16 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	return NULL;
 }
 
-static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target,
-		const char *expr, const char *reg, bool polynomial, bool semi) {
+static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target, const char *expr, const char *reg, MbaStreamKind mode) {
+	const bool polynomial = mode == MBA_STREAM_POLY;
+	const bool semi = mode == MBA_STREAM_MASKED;
 	if (target->size != 32 && target->size != 64) {
 		return NULL;
 	}
 	const int capacity = polynomial || (semi && strlen (expr) >= 1024)? 128: 64;
 	const unsigned rows = polynomial? MBA_POLY_SIDE * MBA_POLY_SIDE:
-		semi? 1 + ((1U << MBA_SEMI_VARS) - 1) * target->size: 1U << MBA_PACKED_INPUTS;
+		semi? 1 + ((1U << MBA_SEMI_VARS) - 1) * target->size:
+		mode == MBA_STREAM_DAG? 1: 1U << MBA_PACKED_INPUTS;
 	MbaStreamValue *stack = R_NEWS (MbaStreamValue, capacity);
 	ut64 *storage = R_NEWS (ut64, capacity * rows);
 	if (!stack || !storage) {
@@ -3575,7 +3693,7 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target,
 	for (i = 0; i < capacity; i++) {
 		stack[i].rows = storage + i * rows;
 	}
-	RStrBuf *out = mba_stream_kind (state, target, expr, reg, polynomial, semi, stack, capacity);
+	RStrBuf *out = mba_stream_kind (state, target, expr, reg, mode, stack, capacity);
 	free (storage);
 	free (stack);
 	return out;
@@ -3583,8 +3701,11 @@ static RStrBuf *mba_stream_mode(const MbaState *state, const RRegItem *target,
 
 static RStrBuf *mba_stream(const MbaState *state, const RRegItem *target, const char *expr, const char *reg) {
 	const bool polynomial = !strpbrk (expr, "&|^");
-	RStrBuf *out = mba_stream_mode (state, target, expr, reg, polynomial, false);
-	return out || polynomial? out: mba_stream_mode (state, target, expr, reg, false, true);
+	RStrBuf *out = mba_stream_mode (state, target, expr, reg, polynomial? MBA_STREAM_POLY: MBA_STREAM_LINEAR);
+	if (out || polynomial) {
+		return out;
+	}
+	return mba_stream_mode (state, target, expr, reg, MBA_STREAM_MASKED);
 }
 
 static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, bool allow_projection, bool *try_dfg);
@@ -3616,7 +3737,7 @@ static RStrBuf *mba_long_project(RReg *regs, const MbaState *original, const cha
 	// Before the replay bound, a skipped arm or a symbolic guard may
 	// still yield a smaller DAG. Never displace that solver.
 	if (retry) {
-		*retry = state.guarded && state.nsteps + state.packed <= MBA_STEPS;
+		*retry = state.guarded && mba_steps (&state) <= MBA_STEPS;
 	}
 	RStrBuf *projected = state.complete && !(retry && *retry)? mba_fallback (&state, expr): NULL;
 	free (trace);
@@ -3696,17 +3817,16 @@ static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, 
 			r->written = false;
 			r->value = 0;
 		}
-		const ut16 value = mba_path (&state, target, expr, NULL, choices, MBA_DAG);
+		const ut16 value = mba_path (&state, target, expr, expr + length, choices, MBA_DAG);
 		if (!value || target->item->size < 32 || (state.nguards && state.memory)) {
-			if (pure && !streamed && !state.npaths && !state.nguards && (state.incomplete || state.nsteps == MBA_STEPS)) {
-				RStrBuf *out = mba_stream (&state, target->item, expr, reg);
-				if (out) {
-					return out;
+			if (state.incomplete || mba_steps (&state) == MBA_STEPS) {
+				RStrBuf *out = NULL;
+				if (pure && !state.npaths && !state.nguards) {
+					out = streamed? mba_stream_mode (&state, target->item, expr, reg, MBA_STREAM_DAG)
+						: mba_stream (&state, target->item, expr, reg);
+				} else if (projection_size && projection_size <= MBA_STEPS && !state.nguards && !state.guarded) {
+					out = mba_long_project (regs, &state, expr, length, reg, projection_size, NULL);
 				}
-			}
-			if (projection_size && projection_size <= MBA_STEPS && !state.nguards && !state.guarded
-					&& (state.incomplete || state.nsteps == MBA_STEPS)) {
-				RStrBuf *out = mba_long_project (regs, &state, expr, length, reg, projection_size, NULL);
 				if (out) {
 					return out;
 				}
@@ -3746,6 +3866,9 @@ static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, 
 		}
 	}
 	RStrBuf *result = mba_slice (&state, root, reg);
+	if (!result && streamed) {
+		result = mba_stream_mode (&state, target->item, expr, reg, MBA_STREAM_DAG);
+	}
 	if (pure && !streamed && !state.nguards && !state.memory && length >= 64) {
 		bool masked = false;
 		ut16 i;
@@ -3759,7 +3882,7 @@ static RStrBuf *mba_filter_inner(RReg *regs, const char *expr, const char *reg, 
 				|| (b->op == 'n' && (b->literal & state.mask) && (b->literal & state.mask) != state.mask);
 		}
 		if (masked) {
-			RStrBuf *out = mba_stream_mode (&state, target->item, expr, reg, false, true);
+			RStrBuf *out = mba_stream_mode (&state, target->item, expr, reg, MBA_STREAM_MASKED);
 			if (out) {
 				// Pure expression trees are compared by token count, not spelling.
 				const char *a = result? r_strbuf_get (result): expr;
