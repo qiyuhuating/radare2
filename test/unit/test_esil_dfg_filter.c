@@ -978,6 +978,27 @@ static bool test_dfg_mba_lifted_words(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_bounded_extraction(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Rejected expansions used to exhaust the node budget before cancellation.
+	const char *expr = "x2,x1,^,-1,^,x2,x1,^,-1,^,7,*,*,"
+		"x2,-1,^,x1,|,x2,x1,^,-1,^,49,*,*,"
+		"x1,-1,^,x2,x1,^,-1,^,77,*,*,"
+		"x2,-1,^,x1,|,-1,^,x2,x1,^,-1,^,14,*,*,"
+		"x2,x1,|,-1,^,x2,x1,^,-1,^,140,*,*,"
+		"x2,x1,^,x2,x1,^,-1,^,98,*,*,"
+		"x2,-1,^,x1,&,x2,x1,^,-1,^,42,*,*,"
+		"x2,x1,&,x2,x1,^,-1,^,63,*,*,-,+,+,-,-,-,-,x0,=";
+	mu_assert_true (filter_is (anal, expr, "x0", "x2,x1,^,0x7,*,0x7,+,x0,="), "bounded extraction preserves cancellation");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1059,6 +1080,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_machine_cone);
 	mu_run_test (test_dfg_mba_lifted_words);
+	mu_run_test (test_dfg_mba_bounded_extraction);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
