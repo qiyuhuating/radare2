@@ -907,14 +907,17 @@ static unsigned mba_truth_small(ut64 table, unsigned n) {
 }
 
 static void mba_truth_split(ut64 table, unsigned n, unsigned split, ut64 *lo, ut64 *hi) {
-	unsigned r;
-	*lo = *hi = 0;
-	for (r = 0; r < (1U << (n - 1)); r++) {
-		const unsigned low = (1U << split) - 1;
-		const unsigned at = (r & low) | ((r & ~low) << 1);
-		*lo |= ((table >> at) & 1) << r;
-		*hi |= ((table >> (at | (1U << split))) & 1) << r;
+	static const ut32 masks[] = { 0x55555555U, 0x33333333U, 0x0f0f0f0fU, 0x00ff00ffU, 0x0000ffffU };
+	ut32 a = table & masks[split], b = (table >> (1U << split)) & masks[split];
+	unsigned i;
+	// Pack the separated bit groups without walking every truth row.
+	for (i = split; i + 1 < n; i++) {
+		const unsigned shift = 1U << i;
+		a = (a | (a >> shift)) & masks[i + 1];
+		b = (b | (b >> shift)) & masks[i + 1];
 	}
+	*lo = a;
+	*hi = b;
 }
 
 enum {
@@ -929,7 +932,7 @@ static unsigned mba_truth_cost(ut64 table, unsigned n, MbaTruthMemo *cache, MbaT
 	if (!table || table == mba_truth_all (n)) {
 		return 0;
 	}
-	const unsigned slot = (table ^ (table >> 32) ^ (n * 2654435769U)) & 255;
+	const unsigned slot = (table ^ (table >> 8) ^ (table >> 16) ^ (table >> 24) ^ (n * 2654435769U)) & 255;
 	MbaTruthMemo *entry = &cache[slot];
 	if (entry->nin == n && entry->table == table) {
 		if (result) {
@@ -1089,66 +1092,65 @@ static void mba_signature_offer(MbaSignaturePlan *plan, ut64 base, const ut64 *t
 	if (n && n - 1 >= plan->cost) {
 		return;
 	}
-	unsigned costs[MBA_SIGNATURE_LEVELS][2];
+	int delta[MBA_SIGNATURE_LEVELS], sign_delta[MBA_SIGNATURE_LEVELS];
+	int cost = 0, positive = 0;
 	for (i = 0; i < n; i++) {
-		costs[i][0] = mba_truth_cost (t[i], plan->n, plan->cache, NULL);
-		costs[i][1] = mba_truth_cost (t[i] ^ plan->all, plan->n, plan->cache, NULL);
+		const int a = mba_truth_cost (t[i], plan->n, plan->cache, NULL);
+		const int b = mba_truth_cost (t[i] ^ plan->all, plan->n, plan->cache, NULL);
+		cost += a + (c[i] != 1 && c[i] != plan->wordmask);
+		positive += c[i] != plan->wordmask;
+		delta[i] = b - a;
+		sign_delta[i] = (c[i] != 1) - (c[i] != plan->wordmask);
 	}
-	unsigned polarity;
-	for (polarity = 0; polarity < (1U << n); polarity++) {
-		ut64 constant = base;
-		unsigned cost = 0;
-		bool positive = false;
-		for (i = 0; i < n; i++) {
-			const bool flip = polarity & (1U << i);
-			const ut64 v = flip? (0 - c[i]) & plan->wordmask: c[i];
-			constant -= flip? c[i]: 0;
-			cost += costs[i][flip] + (v != 1 && v != plan->wordmask);
-			positive |= v != plan->wordmask;
+	ut64 constant = base & plan->wordmask, chosen_constant = 0;
+	unsigned polarity = 0, chosen = 0, best = plan->cost, step;
+	for (step = 0; step < (1U << n); step++) {
+		if (step) {
+			const unsigned k = r_bits_ctz32 (step);
+			polarity ^= 1U << k;
+			const bool flip = polarity & (1U << k);
+			constant = (constant + (flip? 0 - c[k]: c[k])) & plan->wordmask;
+			cost += flip? delta[k]: -delta[k];
+			positive += flip? sign_delta[k]: -sign_delta[k];
 		}
-		constant &= plan->wordmask;
 		const unsigned items = n + !!constant;
-		cost += items? items - 1 + !(positive || constant): 0;
-		if (cost < plan->cost) {
-			plan->cost = cost;
-			plan->count = n;
-			plan->constant = constant;
-			for (i = 0; i < n; i++) {
-				const bool flip = polarity & (1U << i);
-				plan->table[i] = flip? t[i] ^ plan->all: t[i];
-				plan->coef[i] = flip? (0 - c[i]) & plan->wordmask: c[i];
-			}
+		const unsigned score = cost + (items? items - 1 + !(positive || constant): 0);
+		if (score < best || (score == best && score < plan->cost && polarity < chosen)) {
+			best = score;
+			chosen = polarity;
+			chosen_constant = constant;
+		}
+	}
+	if (best < plan->cost) {
+		plan->cost = best;
+		plan->count = n;
+		plan->constant = chosen_constant;
+		for (i = 0; i < n; i++) {
+			const bool flip = chosen & (1U << i);
+			plan->table[i] = flip? t[i] ^ plan->all: t[i];
+			plan->coef[i] = flip? (0 - c[i]) & plan->wordmask: c[i];
 		}
 	}
 }
 
-static void mba_signature_subset(MbaSignaturePlan *plan, const ut64 *values, unsigned rows, ut64 base, const ut64 *weights, unsigned n) {
-	ut64 tables[3] = {0};
+static void mba_signature_subset(MbaSignaturePlan *plan, const ut64 *values,
+		const ut64 *classes, unsigned count, ut64 base, const ut64 *weights, unsigned n) {
+	ut64 tables[3] = {0}, sums[8] = {0};
+	unsigned i;
+	for (i = 1; i < (1U << n); i++) {
+		sums[i] = (sums[i & (i - 1)] + weights[r_bits_ctz32 (i)]) & plan->wordmask;
+	}
 	unsigned r;
-	for (r = 0; r < rows; r++) {
+	for (r = 0; r < count; r++) {
 		const ut64 value = (base - values[r]) & plan->wordmask;
-		unsigned pick = 0, s;
-		for (s = 0; s < (1U << n); s++) {
-			ut64 sum = 0;
-			unsigned i;
-			for (i = 0; i < n; i++) {
-				if (s & (1U << i)) {
-					sum += weights[i];
-				}
-			}
-			if ((sum & plan->wordmask) == value) {
-				pick = s;
-				break;
-			}
-		}
-		if (s == (1U << n)) {
+		unsigned pick;
+		for (pick = 0; pick < (1U << n) && sums[pick] != value; pick++) {}
+		if (pick == (1U << n)) {
 			return;
 		}
-		unsigned i;
-		for (i = 0; i < n; i++) {
-			if (pick & (1U << i)) {
-				tables[i] |= 1ULL << r;
-			}
+		while (pick) {
+			tables[r_bits_ctz32 (pick)] |= classes[r];
+			pick &= pick - 1;
 		}
 	}
 	mba_signature_offer (plan, base, tables, weights, n);
@@ -1157,61 +1159,70 @@ static void mba_signature_subset(MbaSignaturePlan *plan, const ut64 *values, uns
 // Uniform signatures are complete, not samples. Decompose the distinct
 // values into Boolean classes, or a small additive basis of two/three
 // shared weights. Each row is checked exactly modulo the machine word.
-static MBA_NOINLINE ut16 mba_signature_extract(MbaAlgebra *alg, const MbaForm *p, ut16 best) {
-	if (alg->failed || alg->nodes[best].cost < 4 || p->count < 3) {
-		return best;
+static MBA_NOINLINE ut16 mba_signature_build(const MbaAlgebra *alg, const MbaForm *p, unsigned limit, MbaAlgebra *trial) {
+	if (alg->failed || limit < 3 || p->count < 2) {
+		return 0;
 	}
 	ut64 support = 0;
 	int i;
 	for (i = 0; i < p->count; i++) {
 		const MbaTerm *t = &alg->terms[p->first + i];
 		if (t->mask != alg->mask) {
-			return best;
+			return 0;
 		}
 		support |= t->factors;
 	}
 	const unsigned n = r_bits_popcount64 (support);
 	if (n < 2 || n > 5) {
-		return best;
+		return 0;
 	}
 	ut16 atoms[MBA_PACKED_INPUTS];
-	ut64 bits[MBA_PACKED_INPUTS], active = support;
+	ut8 slots[64];
+	ut64 active = support;
 	for (i = 0; active; i++, active &= active - 1) {
 		const unsigned slot = r_bits_ctz64 (active);
 		atoms[i] = alg->atoms[slot];
-		bits[i] = 1ULL << slot;
+		slots[slot] = i;
 		if (alg->nodes[atoms[i]].op != 'i') {
-			return best;
+			return 0;
 		}
 	}
 	const unsigned rows = 1U << n;
-	ut64 values[1 << MBA_PACKED_INPUTS], unique[MBA_SIGNATURE_LEVELS], classes[MBA_SIGNATURE_LEVELS] = {0};
+	ut64 values[1 << MBA_PACKED_INPUTS] = { p->constant };
+	for (i = 0; i < p->count; i++) {
+		const MbaTerm *t = &alg->terms[p->first + i];
+		ut64 factors = t->factors;
+		unsigned row = 0;
+		while (factors) {
+			row |= 1U << slots[r_bits_ctz64 (factors)];
+			factors &= factors - 1;
+		}
+		values[row] -= t->coefficient;
+	}
+	// A subset zeta transform evaluates the complete signature once.
+	for (i = 1; i < rows; i *= 2) {
+		unsigned r;
+		for (r = 0; r < rows; r++) {
+			if (r & i) {
+				values[r] += values[r ^ i];
+			}
+		}
+	}
+	ut64 unique[MBA_SIGNATURE_LEVELS], classes[MBA_SIGNATURE_LEVELS] = {0};
 	unsigned count = 0, r;
 	for (r = 0; r < rows; r++) {
-		ut64 row = 0, value = p->constant;
-		for (i = 0; i < n; i++) {
-			if (r & (1U << i)) {
-				row |= bits[i];
-			}
-		}
-		for (i = 0; i < p->count; i++) {
-			const MbaTerm *t = &alg->terms[p->first + i];
-			if ((row & t->factors) == t->factors) {
-				value -= t->coefficient;
-			}
-		}
-		values[r] = value &= alg->mask;
+		const ut64 value = values[r] & alg->mask;
 		unsigned j;
 		for (j = 0; j < count && unique[j] != value; j++) {}
 		if (j == count) {
 			if (count == MBA_SIGNATURE_LEVELS) {
-				return best;
+				return 0;
 			}
 			unique[count++] = value;
 		}
 		classes[j] |= 1ULL << r;
 	}
-	MbaSignaturePlan plan = { .wordmask = alg->mask, .all = mba_truth_all (n), .n = n, .cost = alg->nodes[best].cost };
+	MbaSignaturePlan plan = { .wordmask = alg->mask, .all = mba_truth_all (n), .n = n, .cost = limit };
 	unsigned base;
 	for (base = 0; base < count && plan.cost > 1; base++) {
 		ut64 coef[MBA_SIGNATURE_LEVELS], table[MBA_SIGNATURE_LEVELS];
@@ -1240,55 +1251,284 @@ static MBA_NOINLINE ut16 mba_signature_extract(MbaAlgebra *alg, const MbaForm *p
 					}
 				}
 				if (j == k) {
-					mba_signature_subset (&plan, values, rows, c, w, 2);
+					mba_signature_subset (&plan, unique, classes, count, c, w, 2);
 				} else if (plan.cost > 4) {
 					const ut64 partial[] = {0, w[0], w[1], sum};
 					unsigned q;
 					for (q = 0; q < R_ARRAY_SIZE (partial) && plan.attempts < 128; q++) {
 						w[2] = (coef[j] - partial[q]) & alg->mask;
 						if (w[2]) {
-							mba_signature_subset (&plan, values, rows, c, w, 3);
+							mba_signature_subset (&plan, unique, classes, count, c, w, 3);
 						}
 					}
 				}
 			}
 		}
 	}
-	if (plan.cost >= alg->nodes[best].cost) {
-		return best;
+	if (plan.cost >= limit) {
+		return 0;
 	}
-	MbaAlgebra trial;
 	MbaTerm terms[MBA_TERMS];
-	mba_alg_init (&trial, terms, alg->mask, alg->budget, false);
+	mba_alg_init (trial, terms, alg->mask, alg->budget, false);
 	for (i = 0; i < n; i++) {
-		trial.nodes[trial.nnodes] = alg->nodes[atoms[i]];
-		atoms[i] = trial.nnodes++;
+		trial->nodes[trial->nnodes] = alg->nodes[atoms[i]];
+		atoms[i] = trial->nnodes++;
 	}
 	ut16 sum[2] = {0};
 	for (i = 0; i < plan.count; i++) {
-		ut16 id = mba_truth_emit (&trial, plan.table[i], atoms, n, plan.cache);
+		ut16 id = mba_truth_emit (trial, plan.table[i], atoms, n, plan.cache);
 		const ut64 c = plan.coef[i];
 		const bool neg = c == alg->mask;
 		if (c != 1 && !neg) {
-			id = mba_intern (&trial, '*', id, mba_number (&trial, c), 0);
+			id = mba_intern (trial, '*', id, mba_number (trial, c), 0);
 		}
-		sum[neg] = sum[neg]? mba_intern (&trial, '+', sum[neg], id, 0): id;
+		sum[neg] = sum[neg]? mba_intern (trial, '+', sum[neg], id, 0): id;
 	}
 	if (plan.constant) {
-		const ut16 id = mba_number (&trial, plan.constant);
-		sum[0] = sum[0]? mba_intern (&trial, '+', sum[0], id, 0): id;
+		const ut16 id = mba_number (trial, plan.constant);
+		sum[0] = sum[0]? mba_intern (trial, '+', sum[0], id, 0): id;
 	}
-	ut16 id = sum[0]? sum[0]: mba_number (&trial, 0);
+	ut16 id = sum[0]? sum[0]: mba_number (trial, 0);
 	if (sum[1]) {
-		id = mba_intern (&trial, '-', sum[1], id, 0);
+		id = mba_intern (trial, '-', sum[1], id, 0);
 	}
-	if (id && !trial.failed && trial.nodes[id].cost < alg->nodes[best].cost) {
-		// The caller only consumes the selected output graph.
+	if (id && !trial->failed && trial->nodes[id].cost < limit) {
+		return id;
+	}
+	return 0;
+}
+
+static ut16 mba_signature_extract(MbaAlgebra *alg, const MbaForm *p, ut16 best) {
+	MbaAlgebra trial;
+	const ut16 id = mba_signature_build (alg, p, alg->nodes[best].cost, &trial);
+	if (id) {
 		memcpy (alg->nodes, trial.nodes, (id + 1) * sizeof (MbaNode));
 		alg->nnodes = id + 1;
 		return id;
 	}
 	return best;
+}
+
+// Additively independent support components need not share a truth table.
+static ut16 mba_signature_import(MbaAlgebra *dst, const MbaAlgebra *src, ut16 id, ut16 *map) {
+	if (!id || dst->failed) {
+		return 0;
+	}
+	if (map[id]) {
+		return map[id];
+	}
+	const MbaNode *n = &src->nodes[id];
+	if (n->op == 'i') {
+		ut16 i;
+		for (i = 1; i < dst->nnodes; i++) {
+			if (dst->nodes[i].op == 'i' && dst->nodes[i].input == n->input) {
+				return map[id] = i;
+			}
+		}
+		if (dst->nnodes == MBA_NODES) {
+			dst->failed = true;
+			return 0;
+		}
+		dst->nodes[dst->nnodes] = (MbaNode){ .op = 'i', .input = n->input };
+		return map[id] = dst->nnodes++;
+	}
+	if (n->op == 'n') {
+		return map[id] = mba_number (dst, n->literal);
+	}
+	const ut16 a = mba_signature_import (dst, src, n->a, map);
+	const ut16 b = mba_signature_import (dst, src, n->b, map);
+	return map[id] = a && b? mba_intern (dst, n->op, a, b, 0): 0;
+}
+
+static MBA_NOINLINE ut16 mba_signature_partition(const MbaAlgebra *alg, const MbaForm *p, ut16 best, MbaAlgebra *trial) {
+	if (alg->failed || !best || alg->nodes[best].cost < 5 || p->count < 3) {
+		return 0;
+	}
+	ut64 groups[MBA_PACKED_INPUTS] = {0}, support = 0;
+	unsigned count = 0, i;
+	for (i = 0; i < p->count; i++) {
+		const MbaTerm *t = &alg->terms[p->first + i];
+		if (t->mask != alg->mask) {
+			return 0;
+		}
+		ut64 g = t->factors;
+		support |= g;
+		unsigned j;
+		for (j = 0; j < count;) {
+			if (g & groups[j]) {
+				g |= groups[j];
+				groups[j] = groups[--count];
+			} else {
+				j++;
+			}
+		}
+		if (count == MBA_PACKED_INPUTS) {
+			return 0;
+		}
+		groups[count++] = g;
+	}
+	if (count < 2 || r_bits_popcount64 (support) > MBA_PACKED_INPUTS) {
+		return 0;
+	}
+	// Opaque arithmetic words remain exact symbolic atoms. Their
+	// underlying inputs may overlap another component; additivity
+	// holds for arbitrary values of all materialized words.
+	MbaTerm scratch[MBA_TERMS];
+	mba_alg_init (trial, scratch, alg->mask, alg->budget, false);
+	unsigned constant_group = 0, largest = 0, g;
+	for (g = 0; g < count; g++) {
+		unsigned terms = 0, j;
+		for (j = 0; j < p->count; j++) {
+			terms += !!(alg->terms[p->first + j].factors & groups[g]);
+		}
+		if (terms > largest) {
+			largest = terms;
+			constant_group = g;
+		}
+	}
+	ut16 sums[2] = {0};
+	for (i = 0; i < count; i++) {
+		MbaAlgebra part;
+		MbaTerm terms[MBA_TERMS];
+		mba_alg_init (&part, terms, alg->mask, alg->budget, false);
+		// Rebuild the exact atom graphs, preserving the factor slots.
+		ut16 map[MBA_NODES] = {0};
+		ut64 active = groups[i];
+		while (active) {
+			const unsigned k = r_bits_ctz64 (active);
+			const ut16 id = mba_signature_import (&part, alg, alg->atoms[k], map);
+			if (!id || part.failed) {
+				return 0;
+			}
+			part.atoms[k] = id;
+			part.natoms = R_MAX (part.natoms, k + 1);
+			active &= active - 1;
+		}
+		MbaForm f = { .constant = i == constant_group? p->constant: 0 };
+		unsigned j;
+		for (j = 0; j < p->count; j++) {
+			const MbaTerm t = alg->terms[p->first + j];
+			if (t.factors & groups[i]) {
+				mba_accumulate (&part, &f, t);
+			}
+		}
+		ut16 next = mba_extract (&part, &f, 0);
+		if (!next || part.failed) {
+			return 0;
+		}
+		next = mba_signature_extract (&part, &f, next);
+		const MbaNode *node = &part.nodes[next];
+		const bool sub = node->op == '-' && part.nodes[node->b].op == 'n' && !part.nodes[node->b].literal;
+		const bool mul = node->op == '*' && part.nodes[node->b].op == 'n' && part.nodes[node->b].literal == alg->mask;
+		const bool neg = sub || mul;
+		memset (map, 0, sizeof (map));
+		const ut16 id = mba_signature_import (trial, &part, neg? node->a: next, map);
+		if (!id || trial->failed) {
+			return 0;
+		}
+		sums[neg] = sums[neg]? mba_intern (trial, '+', sums[neg], id, 0): id;
+	}
+	ut16 id = sums[0]? sums[0]: mba_number (trial, 0);
+	if (sums[1]) {
+		id = mba_intern (trial, '-', sums[1], id, 0);
+	}
+	if (id && !trial->failed && trial->nodes[id].cost < alg->nodes[best].cost) {
+		return id;
+	}
+	return 0;
+}
+
+// Only complete columns are eligible. Restrict the speculative sparse
+// pass before copying or allocating any candidate graph.
+static bool mba_signature_eligible(const MbaAlgebra *alg, const MbaForm *p, bool sparse) {
+	ut64 support = 0;
+	unsigned i;
+	for (i = 0; i < p->count; i++) {
+		const MbaTerm *t = &alg->terms[p->first + i];
+		if (t->mask != alg->mask) {
+			return false;
+		}
+		support |= t->factors;
+	}
+	if (r_bits_popcount64 (support) > MBA_PACKED_INPUTS) {
+		return false;
+	}
+	if (!sparse) {
+		return true;
+	}
+	ut64 leaves = 0;
+	while (support) {
+		const unsigned k = r_bits_ctz64 (support);
+		if (alg->nodes[alg->atoms[k]].op == 'i') {
+			leaves |= 1ULL << k;
+		}
+		support &= support - 1;
+	}
+	unsigned terms = 0;
+	for (i = 0; i < p->count; i++) {
+		terms += !(alg->terms[p->first + i].factors & ~leaves);
+	}
+	return terms >= 2 && r_bits_popcount64 (leaves) >= 2;
+}
+
+static MBA_NOINLINE ut16 mba_uniform_candidate(const MbaAlgebra *alg, const MbaForm *p, ut16 best, MbaAlgebra *out) {
+	if (alg->failed || !best || alg->nodes[best].cost < 3 || p->count < 2
+			|| !mba_signature_eligible (alg, p, false)) {
+		return 0;
+	}
+	const ut16 partition = mba_signature_partition (alg, p, best, out);
+	if (!partition) {
+		return mba_signature_build (alg, p, alg->nodes[best].cost, out);
+	}
+	// A cheaper partition is an upper bound on the full search; allow
+	// a tied complete signature so earlier deterministic choices survive.
+	MbaAlgebra other;
+	const unsigned limit = R_MIN (alg->nodes[best].cost, out->nodes[partition].cost + 1);
+	const ut16 id = mba_signature_build (alg, p, limit, &other);
+	if (id && other.nodes[id].cost <= out->nodes[partition].cost) {
+		memcpy (out->nodes, other.nodes, (id + 1) * sizeof (MbaNode));
+		out->nnodes = id + 1;
+		out->failed = false;
+		return id;
+	}
+	return partition;
+}
+
+static ut16 mba_uniform_extract(MbaAlgebra *alg, const MbaForm *p, ut16 best) {
+	MbaAlgebra trial;
+	const ut16 id = mba_uniform_candidate (alg, p, best, &trial);
+	if (id) {
+		memcpy (alg->nodes, trial.nodes, (id + 1) * sizeof (MbaNode));
+		alg->nnodes = id + 1;
+		return id;
+	}
+	return best;
+}
+
+typedef struct {
+	MbaNode *nodes;
+	ut16 root;
+} MbaSignatureResult;
+
+static ut16 mba_finish_root(MbaAlgebra *alg, ut16 id);
+
+// Do not reserve a second full algebra in the common solve frame. Only
+// a strictly smaller speculative result pays for a compact graph copy.
+static MBA_NOINLINE void mba_sparse_signature(const MbaAlgebra *alg, const MbaForm *p,
+		ut16 best, MbaSignatureResult *result) {
+	MbaAlgebra trial;
+	ut16 id = mba_uniform_candidate (alg, p, best, &trial);
+	if (!id) {
+		return;
+	}
+	id = mba_finish_root (&trial, id);
+	const size_t size = (id + 1) * sizeof (MbaNode);
+	MbaNode *nodes = malloc (size);
+	if (nodes) {
+		memcpy (nodes, trial.nodes, size);
+		result->nodes = nodes;
+		result->root = id;
+	}
 }
 
 // For large uniform linear cones, transpose the evaluation. Propagate
@@ -1385,7 +1625,7 @@ static ut16 mba_packed(MbaAlgebra *alg, const MbaState *state, const bool *live,
 		mba_accumulate (alg, &p, (MbaTerm){ i, alg->mask, 0 - coeff[i] });
 	}
 	const ut16 best = mba_extract (alg, &p, 0);
-	return best && state->pure? mba_signature_extract (alg, &p, best): best;
+	return best && state->pure? mba_uniform_extract (alg, &p, best): best;
 }
 
 // A consumer may observe just a few bits. At joins take the union, not
@@ -2055,7 +2295,7 @@ static void mba_restore_form(MbaAlgebra *alg, MbaForm *p, const MbaForm *forms, 
 	p->columns = false;
 }
 
-static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_sparse_mode(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need, bool recover) {
+static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_sparse_mode(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need, bool recover, MbaSignatureResult *signature) {
 	MbaForm forms[MBA_NODES];
 	forms[0] = (MbaForm){0};
 	ut16 aliases[64];
@@ -2279,15 +2519,21 @@ static inline FUNC_ATTR_ALWAYS_INLINE ut16 mba_sparse_mode(MbaAlgebra *alg, cons
 		}
 		best = candidate;
 	}
+	if (signature && best && !alg->failed && alg->nodes[best].cost >= 6
+			&& root >= 20 && forms[root].count >= 3
+			&& mba_signature_eligible (alg, &forms[root], true)) {
+		// The original sparse answer and its metadata stay intact.
+		mba_sparse_signature (alg, &forms[root], best, signature);
+	}
 	return best;
 }
 
-static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need) {
-	return mba_sparse_mode (alg, state, live, root, join, need, false);
+static ut16 mba_sparse(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, bool join, const ut64 *need, MbaSignatureResult *signature) {
+	return mba_sparse_mode (alg, state, live, root, join, need, false, signature);
 }
 
 static MBA_NOINLINE ut16 mba_sparse_recover(MbaAlgebra *alg, const MbaState *state, const bool *live, ut16 root, const ut64 *need) {
-	return mba_sparse_mode (alg, state, live, root, false, need, true);
+	return mba_sparse_mode (alg, state, live, root, false, need, true, NULL);
 }
 
 // Known-one/known-zero facts over the observed word. Carry bounds are
@@ -2884,7 +3130,7 @@ static MBA_NOINLINE ut16 mba_refine(MbaAlgebra *alg, ut16 id, int budget, bool r
 		mba_demand (&scratch, need, id);
 		mba_alg_init (&trial, terms, UT64_MAX, budget, recover || pass == 0);
 		const ut16 next = recover? mba_sparse_recover (&trial, &scratch, live, id, need)
-			: mba_sparse (&trial, &scratch, live, id, false, need);
+			: mba_sparse (&trial, &scratch, live, id, false, need, NULL);
 		if (!next || trial.failed || trial.nodes[next].cost >= alg->nodes[id].cost) {
 			break;
 		}
@@ -3233,6 +3479,24 @@ static ut16 mba_finish_root(MbaAlgebra *alg, ut16 id) {
 		bool changed = false;
 		for (side = 0; side < 2; side++, child = n->b, other = n->a) {
 			const MbaNode *c = &alg->nodes[child];
+			if (alg->nodes[id].cost >= 3) {
+				if (op == '&' && (c->op == '-' || c->op == '*') && mba_lowbit_mask (alg, other, child)) {
+					id = other;
+					break;
+				}
+				if (c->op == '&' && c->cost >= 3) {
+					const char aop = alg->nodes[c->a].op, bop = alg->nodes[c->b].op;
+					const ut16 x = (bop == '-' || bop == '*') && mba_lowbit_mask (alg, c->a, c->b)? c->a:
+						(aop == '-' || aop == '*') && mba_lowbit_mask (alg, c->b, c->a)? c->b: 0;
+					if (x) {
+						n->a = side? other: x;
+						n->b = side? x: other;
+						changed = true;
+						break;
+					}
+				}
+			}
+
 			if ((op == '+' || (op == '-' && side == 0)) && c->op == '-' && alg->nodes[c->b].op == 'n' && !alg->nodes[c->b].literal) {
 				n->op = op == '+'? '-': '+';
 				n->a = c->a;
@@ -3287,6 +3551,7 @@ static ut16 mba_finish_root(MbaAlgebra *alg, ut16 id) {
 static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, int inputs, int ops, bool temporary, const char *reg, bool join, bool masked) {
 	MbaTerm terms[MBA_TERMS];
 	MbaAlgebra alg;
+	MbaSignatureResult signature = {0};
 	mba_alg_init (&alg, terms, state->mask, state->budget, false);
 	ut16 id = 0;
 	// Only one machine word of truth bits. Larger supports use sparse cuts.
@@ -3297,7 +3562,8 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 	if (!id && !alg.failed) {
 		memset (need, 0, sizeof (need));
 		mba_demand (state, need, root);
-		id = mba_sparse (&alg, state, live, root, join, need);
+		id = mba_sparse (&alg, state, live, root, join, need,
+			state->pure && !join && !state->guarded && inputs <= 5? &signature: NULL);
 	}
 	const bool lift = alg.boundary && alg.alternate && !join && !state->guarded;
 	if (masked && !join && !state->guarded && inputs <= 4 && ops >= 3 && (!id || alg.failed || alg.nodes[id].cost > 1)) {
@@ -3334,7 +3600,7 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 	if (lift && (!id || alg.failed || alg.nodes[id].cost > 1)) {
 		MbaAlgebra trial;
 		mba_alg_init (&trial, terms, state->mask, state->budget, true);
-		const ut16 next = mba_sparse (&trial, state, live, root, false, need);
+		const ut16 next = mba_sparse (&trial, state, live, root, false, need, NULL);
 		if (next && !trial.failed && (!id || alg.failed || trial.nodes[next].cost < alg.nodes[id].cost)) {
 			mba_select_graph (&alg, &trial, next);
 			id = next;
@@ -3364,6 +3630,7 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 		}
 	}
 	if (!id || alg.failed) {
+		free (signature.nodes);
 		return NULL;
 	}
 	if (state->pure && !join && !state->guarded && !state->zero_extend && state->bits == 64
@@ -3374,6 +3641,15 @@ static RStrBuf *mba_solve(const MbaState *state, const bool *live, ut16 root, in
 	if (state->pure && !join && !state->guarded && !state->zero_extend && state->bits == 64
 			&& inputs == 2 && ops >= 6 && alg.nodes[id].cost > 1) {
 		id = mba_bit_residual (&alg, id);
+	}
+	if (signature.nodes) {
+		const ut16 sig = signature.root;
+		if (signature.nodes[sig].cost < alg.nodes[id].cost) {
+			memcpy (alg.nodes, signature.nodes, (sig + 1) * sizeof (MbaNode));
+			alg.nnodes = sig + 1;
+			id = sig;
+		}
+		free (signature.nodes);
 	}
 	const bool extend = state->zero_extend && alg.nodes[id].op != 'n';
 	// A removed guard pays for at most one terminal zero extension.
@@ -3550,7 +3826,7 @@ static MBA_NOINLINE bool mba_guard_prove(MbaState *state, ut16 id, ut64 *value) 
 	const int budget = state->budget - id;
 	MbaAlgebra alg;
 	mba_alg_init (&alg, terms, state->mask, budget, false);
-	const ut16 best = mba_sparse (&alg, state, live, id, false, need);
+	const ut16 best = mba_sparse (&alg, state, live, id, false, need, NULL);
 	state->budget -= id + budget - R_MAX (0, alg.budget);
 	if (best && !alg.failed && alg.nodes[best].op == 'n') {
 		*value = alg.nodes[best].literal;
@@ -4906,6 +5182,12 @@ static ut16 mba_semi_two(MbaAlgebra *alg, const MbaStreamValue *v, unsigned widt
 // Recover one uniform Boolean table with Shannon cofactors. Test exact
 // degenerate, equal and complementary cofactors before expanding two arms.
 static ut16 mba_semi_truth(MbaAlgebra *alg, unsigned table, unsigned nin) {
+	unsigned i;
+	for (i = 0; i < nin && alg->nodes[alg->atoms[i]].op == 'i'; i++) {}
+	if (i == nin && alg->mask == UT64_MAX) {
+		MbaTruthMemo cache[256] = {0};
+		return mba_truth_emit (alg, table, alg->atoms, nin, cache);
+	}
 	const unsigned all = (1U << (1U << nin)) - 1;
 	if (!table || table == all) {
 		return mba_number (alg, table? alg->mask: 0);
@@ -5087,6 +5369,43 @@ static ut16 mba_semi_scaled(MbaAlgebra *alg, const MbaStreamValue *v, unsigned n
 	return id;
 }
 
+// If every column has the bit-zero coefficients modulo its own
+// precision, a single subset transform recovers the full-word form.
+// Two distinct nonzero bit-zero deltas rule out any single-scale profile.
+static bool mba_semi_uniform(MbaAlgebra *alg, const MbaStreamValue *v, unsigned nin,
+		unsigned width, MbaForm *p, bool *multiple) {
+	const unsigned rows = 1U << nin;
+	ut64 d[1 << MBA_SEMI_VARS] = {0}, scale = 0;
+	unsigned r;
+	for (r = 1; r < rows; r++) {
+		const ut64 c = mba_semi_delta (v, v->rows, r, 0, width) & alg->mask;
+		d[r] = c;
+		if (c) {
+			*multiple |= scale && scale != c;
+			scale = c;
+		}
+		unsigned bit;
+		for (bit = 1; bit < width; bit++) {
+			const ut64 q = alg->mask >> bit;
+			if ((c ^ mba_semi_delta (v, v->rows, r, bit, width)) & q) {
+				return false;
+			}
+		}
+	}
+	unsigned i;
+	for (i = 1; i < rows; i *= 2) {
+		for (r = 0; r < rows; r++) {
+			if (r & i) {
+				d[r] -= d[r ^ i];
+			}
+		}
+	}
+	for (r = 1; r < rows; r++) {
+		mba_accumulate (alg, p, (MbaTerm){ r, alg->mask, d[r] });
+	}
+	return true;
+}
+
 // Invert each bit's normalized signature. Coefficients on bit b are only
 // defined modulo 2^(width-b), so join compatible residues across bit positions.
 static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned nin, unsigned width) {
@@ -5125,12 +5444,14 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 			break;
 		}
 	}
-	MbaAlgebra scaled_alg = *alg;
-	const ut16 scaled = mba_semi_scaled (&scaled_alg, v, nin, width);
 	MbaForm p = { .constant = v->rows[0] & alg->mask };
+	bool multiple = false;
+	const bool uniform = mba_semi_uniform (alg, v, nin, width, &p, &multiple);
+	MbaAlgebra scaled_alg = *alg;
+	const ut16 scaled = uniform && multiple? 0: mba_semi_scaled (&scaled_alg, v, nin, width);
 	const unsigned rows = 1U << nin;
 	unsigned bit;
-	for (bit = 0; bit < width; bit++) {
+	for (bit = 0; !uniform && bit < width; bit++) {
 		const ut64 q = alg->mask >> bit, m = 1ULL << bit;
 		ut64 d[1 << MBA_SEMI_VARS] = {0};
 		unsigned r;
@@ -5195,6 +5516,9 @@ static ut16 mba_semi_extract(MbaAlgebra *alg, const MbaStreamValue *v, unsigned 
 		if (direct && (!id || alg->nodes[direct].cost < alg->nodes[id].cost)) {
 			id = direct;
 		}
+	}
+	if (id && !alg->failed) {
+		id = mba_uniform_extract (alg, &p, id);
 	}
 	if (scaled && (!id || alg->failed || scaled_alg.nodes[scaled].cost < alg->nodes[id].cost)) {
 		*alg = scaled_alg;
@@ -5644,7 +5968,7 @@ static RStrBuf *mba_stream_kind(const MbaState *state, const RRegItem *target, c
 	}
 	ut16 id = semi? mba_semi_extract (&alg, &stack[0], nin, target->size): mba_extract (&alg, &p, 0);
 	if (!polynomial && !semi && !wordpoly && id && !alg.failed) {
-		id = mba_signature_extract (&alg, &p, id);
+		id = mba_uniform_extract (&alg, &p, id);
 	}
 	if (wordpoly && nin == 2 && !alg.failed) {
 		id = mba_wordpoly_extract (&alg, coef, alg.atoms[0], alg.atoms[1], id);

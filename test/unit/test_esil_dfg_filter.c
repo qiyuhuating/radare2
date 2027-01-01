@@ -387,8 +387,8 @@ static bool test_dfg_mba_semilinear(void) {
 		const char *expected;
 	} cases[] = {
 		{ "x1,0x123456789abcdef0,^,1111,*", "x1,0x123456789abcdef0,^,0x457,*,x0,=" },
-		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
-		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x1,x2,x3,x4,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x1,x2,x3,x4,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
 		{ "x1,x2,+,0x123456789abcdef0,&", "x1,x2,+,0x123456789abcdef0,&,x0,=" },
 		{ "x1,0x457,|,1111,*", "x1,0x457,|,0x457,*,x0,=" },
 	};
@@ -1096,6 +1096,66 @@ static bool test_dfg_mba_carry_proof(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_signature_partition(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Arbitrary masks cancel, leaving a complete multiword signature.
+	RStrBuf *expr = r_strbuf_new ("x1,8,*,x3,5,*,+,x1,x2,&,3,*,x1,x3,&,5,*,+,-");
+	unsigned i;
+	for (i = 0; i < 8; i++) {
+		r_strbuf_append (expr, ",x1,0x1234567890abcdef,&,x1,0x1234567890abcdef,&,-,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x1,x3,|,0xfffffffffffffffb,*,x1,x2,-1,^,&,0xfffffffffffffffd,*,+,x0,="),
+		"recover uniform coefficients across arbitrary masked cancellation");
+	// A variable product is independent as a materialized word, even
+	// though its underlying inputs also occur in the linear component.
+	const char *mixed = "x2,x1,&,3,*,x2,-1,^,x1,&,8,*,x2,-1,^,x1,|,-1,^,6,*,x2,x1,|,5,*,x2,2,*,x2,x1,-1,^,&,x2,-1,^,x1,&,*,x2,x1,|,x2,x1,&,*,+,+,-,+,+,+,x0,=";
+	mu_assert_true (filter_is (anal, mixed, "x0", "x2,x1,^,0x3,*,x2,x1,*,+,x0,="),
+		"simplify a linear component alongside an opaque product");
+	const char *separate = "x1,x2,-1,^,x1,&,x5,x4,x3,&,^,4,*,x5,x4,x3,-1,^,|,|,x5,x4,x3,&,|,x5,-1,^,x4,x3,-1,^,&,&,4,*,x5,-1,^,x4,-1,^,x3,|,|,x5,-1,^,x4,x3,&,^,x5,-1,^,x4,x3,-1,^,&,|,x4,x3,^,+,-,-,-,+,+,-,+,-,x0,=";
+	mu_assert_true (filter_is (anal, separate, "x0",
+		"x2,x1,&,x4,x5,^,0xfffffffffffffffd,*,x4,x5,^,x3,&,+,-,x0,="),
+		"partition a five-word signature into two independent supports");
+	mu_assert_true (filter_is (anal, "x2,x1,0,-,x1,&,0,-,x1,&,^,x0,=", "x0", "x1,x2,^,x0,="),
+		"remove an isolated-low-bit mask inside an enclosing XOR");
+	// A high-bit-only difference is not uniform over the word.
+	r_strbuf_set (expr, "x1,8,*,x3,5,*,+,x1,x2,&,3,*,x1,x3,&,5,*,+,-");
+	for (i = 0; i < 8; i++) {
+		r_strbuf_append (expr, ",x1,0x1234567890abcdef,&,x1,0x1234567890abcdef,&,-,+");
+	}
+	r_strbuf_append (expr, ",x3,0x8000000000000000,&,+,x0,=");
+	RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, r_strbuf_get (expr), "x0", false, false);
+	mu_assert_true (filtered, "nonuniform near miss result");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned j, k;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+			for (k = 0; k < R_ARRAY_SIZE (values); k++) {
+				r_reg_setv (anal->reg, "x1", values[i]);
+				r_reg_setv (anal->reg, "x2", values[j]);
+				r_reg_setv (anal->reg, "x3", values[k]);
+				mu_assert_true (r_esil_parse (esil, r_strbuf_get (expr)), "original nonuniform trace");
+				const ut64 expected = r_reg_getv (anal->reg, "x0");
+				mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), "filtered nonuniform trace");
+				mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, "preserve the highest bit");
+			}
+		}
+	}
+	r_esil_free (esil);
+	r_strbuf_free (filtered);
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -1181,6 +1241,7 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_word_polynomial);
 	mu_run_test (test_dfg_mba_uniform_recovery);
 	mu_run_test (test_dfg_mba_carry_proof);
+	mu_run_test (test_dfg_mba_signature_partition);
 	mu_run_test (test_dfg_mba_long_projection);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
