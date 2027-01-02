@@ -1340,6 +1340,15 @@ static bool test_dfg_mba_lazy_masked(void) {
 	r_strbuf_append (expr, ",x0,=");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
 		"complemented table weights cancel modulo the complete word");
+	// Adjacent Boolean reductions can reuse the decoded table directly.
+	// A masked right-nested expression exercises both constants and tables.
+	r_strbuf_set (expr, "x1,x2,^");
+	for (i = 0; i < 64; i++) {
+		r_strbuf_append (expr, ",x1,x2,x3,0xabc,&,|,^,x1,x2,x3,0xabc,&,|,^,-,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"preserve right-nested Boolean reductions through cancellation");
 	r_strbuf_free (expr);
 	r_anal_free (anal);
 	r_io_free (io);
@@ -1659,6 +1668,80 @@ static bool test_dfg_mba_live_bitmap(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_decoded_operands(void) {
+	static const struct {
+		const char *expr, *expected;
+	} cases[] = {
+		// The plain register is read at the load. The sum reads it before the write.
+		{ "1,rbx,=,rbx,2,rbx,=,[8],rax,=", "rbx,2,rbx,=,[8],rax,=" },
+		{ "1,rbx,=,4,rbx,+,2,rbx,=,[8],rax,=", "1,rbx,=,4,rbx,+,[8],rax,=" },
+		{ "8,rbx,+,1,rbx,+=,[8],rax,=", "8,rbx,+,[8],rax,=" },
+		{ "rbx,1,rbx,+=,[8],rax,=", NULL },
+		{ "1,rbx,=,3,rbx,*=,2,rcx,=,rbx,[8],rax,=", "1,rbx,=,3,rbx,*=,rbx,[8],rax,=" },
+		{ "1,rbx,=,2,rbx,+=,$z,rax,=", NULL },
+		{ "1,rbp,8,+,=[4],4,rbp,-,[4],rax,=", "4,rbp,-,[4],rax,=" },
+		{ "1,0x00aB,rbp,+,=[2],0xAD,rbp,+,[4],rax,=", "0xAD,rbp,+,[4],rax,=" },
+		{ "1,rbp,=[8],-1,rbp,+,[4],rax,=", NULL },
+		{ "1,rbx,=,3,rbx,+=x,rbx,[4],rax,=", NULL },
+		{ "0x002G,rbx,+,rbx,=,1,rax,=", NULL },
+		{ "1,rax,=,rcx,?{,0,rcx,=,rcx,rdx,/,rax,=,}", NULL },
+	};
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (filter_is (anal, cases[i].expr, "rax", cases[i].expected? cases[i].expected: cases[i].expr),
+			cases[i].expr);
+	}
+	const char *expr = "1,rbx,=[8],8,rbx,+,[4],rax,=";
+	mu_assert_true (filter_is (anal, expr, "rax", "8,rbx,+,[4],rax,="), "full-width base");
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr rax .64 .0 0\ngpr rbx .32 .64 0\n"), "replace profile with narrower base");
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, expr, "rax", expr), "do not reuse a stale profile");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_memory_bytes(void) {
+	static const struct {
+		const char *expr, *expected;
+	} cases[] = {
+		{ "1,0x20,rbp,+,=[8],0x10,rbp,+,[8],rax,=", "0x10,rbp,+,[8],rax,=" },
+		{ "1,0x10,rbp,+,=[8],0x10,rbp,+,[8],rax,=", NULL },
+		{ "1,0x10,rbp,+,=[8],2,0x10,rbp,+,=[4],3,0x14,rbp,+,=[4],0x10,rbp,+,[8],rax,=",
+			"2,0x10,rbp,+,=[4],3,0x14,rbp,+,=[4],0x10,rbp,+,[8],rax,=" },
+		{ "1,0xfffffffffffffff8,rbp,+,=[8],0,rbp,+,[8],rax,=", "0,rbp,+,[8],rax,=" },
+		{ "1,0x20,rbp,+,=[8],0x10,rsp,+,[8],rax,=", NULL },
+		{ "1,0x20,rbp,+,=[8],0x10,rbp,+=,0x10,rbp,+,[8],rax,=", NULL },
+		{ "1,0x20,rbp,+,=[8],1,bp,=,0x10,rbp,+,[8],rax,=", NULL },
+		{ "1,0x10,rbp,+,=[8],2,0x10,rbp,+,+=[8],0x14,rbp,+,[4],rax,=", NULL },
+	};
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (filter_is (anal, cases[i].expr, "rax", cases[i].expected? cases[i].expected: cases[i].expr),
+			cases[i].expr);
+	}
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "1,0x20,x1,+,=[8],0x10,x1,+,[8],x0,=", "x0", "0x10,x1,+,[8],x0,="),
+		"ARM byte ranges with a common unchanged base");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 int main(int argc, char **argv) {
 	mu_run_test (test_filter_regs);
 	mu_run_test (test_lemon_const_folder);
@@ -1684,6 +1767,8 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_trace_signext);
 	mu_run_test (test_dfg_mba_signext_demand);
 	mu_run_test (test_dfg_mba_live_bitmap);
+	mu_run_test (test_dfg_mba_decoded_operands);
+	mu_run_test (test_dfg_mba_memory_bytes);
 	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
