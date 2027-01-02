@@ -387,9 +387,9 @@ static bool test_dfg_mba_semilinear(void) {
 		const char *expected;
 	} cases[] = {
 		{ "x1,0x123456789abcdef0,^,1111,*", "x1,0x123456789abcdef0,^,0x457,*,x0,=" },
-		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
-		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x4,x3,x1,x2,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
-		{ "x1,x2,+,0x123456789abcdef0,&", NULL },
+		{ "x1,x2,^,x3,^,x4,^,0x123456789abcdef0,^,1111,*", "x1,x2,x3,x4,^,^,^,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,&,x3,&,x4,&,0x123456789abcdef0,^,1111,*", "x1,x2,x3,x4,&,&,&,0x123456789abcdef0,^,0x457,*,x0,=" },
+		{ "x1,x2,+,0x123456789abcdef0,&", "x1,x2,+,0x123456789abcdef0,&,x0,=" },
 		{ "x1,0x457,|,1111,*", "x1,0x457,|,0x457,*,x0,=" },
 	};
 	// Add a masked Boolean zero using the identity OR + AND = a + b.
@@ -400,20 +400,23 @@ static bool test_dfg_mba_semilinear(void) {
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	RStrBuf *expr = r_strbuf_new (NULL);
-	for (unsigned i = 0; i < R_ARRAY_SIZE (cases); i++) {
+	unsigned i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
 		r_strbuf_set (expr, cases[i].expr);
-		for (int j = 0; j < 12; j++) {
+		int j;
+		for (j = 0; j < 12; j++) {
 			r_strbuf_append (expr, zero);
 		}
 		r_strbuf_append (expr, ",x0,=");
 		const char *input = r_strbuf_get (expr);
-		mu_assert_true (filter_is (anal, input, "x0", cases[i].expected? cases[i].expected: input), "exact masked profiles or conservative carry fallback");
+		mu_assert_true (filter_is (anal, input, "x0", cases[i].expected), "exact masked profiles including opaque carries");
 	}
 	r_anal_use (anal, "x86");
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	r_strbuf_set (expr, "ebx,0x87654321,^,0x80000000,*");
-	for (int j = 0; j < 12; j++) {
+	int j;
+	for (j = 0; j < 12; j++) {
 		r_strbuf_append (expr, ",ecx,0xabcdef,&,edx,0x12345678,^,|,+,ecx,0xabcdef,&,edx,0x12345678,^,&,+,-1,ecx,0xabcdef,&,*,+,-1,edx,0x12345678,^,*,+");
 	}
 	r_strbuf_append (expr, ",eax,=");
@@ -455,6 +458,15 @@ static bool test_dfg_mba_guarded(void) {
 		// A nonzero one-bit mask is exactly that bit, not an arbitrary mask.
 		{ "1,x1,&,?{,1,x1,&,x3,+,x0,=,}{,1,x3,+,x0,=,}", "x3,0x1,+,x0,=" },
 		{ "3,x1,&,?{,3,x1,&,x3,+,x0,=,}{,3,x3,+,x0,=,}", NULL },
+		// Full-word local guard proofs must distinguish annihilators,
+		// variability, and shift operand order.
+		{ "x1,0,&,?{,7,x0,=,}{,9,x0,=,}", "0x9,x0,=" },
+		{ "x1,-1,|,?{,7,x0,=,}{,9,x0,=,}", "0x7,x0,=" },
+		{ "x1,0,*,?{,7,x0,=,}{,9,x0,=,}", "0x9,x0,=" },
+		{ "0,x1,-,?{,7,x0,=,}{,9,x0,=,}", NULL },
+		{ "x1,0,>>,?{,7,x0,=,}{,9,x0,=,}", "0x9,x0,=" },
+		{ "0,x1,>>,?{,7,x0,=,}{,9,x0,=,}", NULL },
+		{ "x1,x1,-,?{,x2,?{,3,x0,=,}{,5,x0,=,},}{,9,x0,=,}", "0x9,x0,=" },
 	};
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -465,15 +477,19 @@ static bool test_dfg_mba_guarded(void) {
 	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
 	REsil *esil = r_esil_new (&opt);
 	esil->anal = anal;
-	for (size_t i = 0; i < R_ARRAY_SIZE (cases); i++) {
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
 		const char *expr = cases[i].expr;
 		RStrBuf *out = r_anal_esil_dfg_filter_expr (anal, expr, "x0", false, false);
 		mu_assert_notnull (out, expr);
 		mu_assert_streq (r_strbuf_get (out), cases[i].expected? cases[i].expected: expr, expr);
-		for (int row = 0; row < 64; row++) {
+		int row;
+		for (row = 0; row < 64; row++) {
 			ut64 init[7], expected = 0;
-			for (int pass = 0; pass < 2; pass++) {
-				for (int j = 0; j < R_ARRAY_SIZE (init); j++) {
+			int pass;
+			for (pass = 0; pass < 2; pass++) {
+				int j;
+				for (j = 0; j < R_ARRAY_SIZE (init); j++) {
 					char name[16];
 					snprintf (name, sizeof (name), "x%d", j);
 					if (!pass) {
@@ -504,6 +520,12 @@ static bool test_dfg_mba_guarded(void) {
 	free (expr);
 	r_strbuf_free (deep);
 	mu_assert_true (projected, "fall back to both arms after the emitter depth limit");
+	// Skipping an arm is not permission to ignore malformed boundaries.
+	const char *empty = "0,?{,1,,x0,=,}{,9,x0,=,}";
+	const char *bad = "0,?{,1,x0,=,}BAD,9,x0,=";
+	mu_assert_true (filter_is (anal, empty, "x0", empty), "reject empty token in skipped arm");
+	mu_assert_true (filter_is (anal, bad, "x0", bad), "reject malformed branch delimiter");
+
 	r_esil_free (esil);
 	r_anal_free (anal);
 	r_io_free (io);
@@ -693,8 +715,8 @@ static bool test_dfg_live_stack(void) {
 		{ "rbx,rcx,rdx,ROT,SWAP,rsi,=,-,rax,=", "rbx,rcx,SWAP,-,rax,=" },
 		{ "rcx,rbx,>>,rdi,^,rdi,^,rax,=", "rcx,rbx,LSR,rax,=" },
 		{ "64,rbx,>>,rdi,^,rdi,^,rax,=", "0x0,rax,=" },
-		{ "7,rbx,=,rbx,NUM,1,rbx,=,rbx,-,rax,=", NULL },
-		{ "7,rbx,=,rbx,1,rbx,=,rbx,-,rax,=", "rbx,1,rbx,=,rbx,-,rax,=" },
+		{ "7,rbx,=,rbx,NUM,1,rbx,=,rbx,-,rax,=", "0xfffffffffffffffa,rax,=" },
+		{ "7,rbx,=,rbx,1,rbx,=,rbx,-,rax,=", "0x0,rax,=" },
 		{ "7,rbx,=,0,rbx,==,$z,rax,=", NULL },
 		// A select can leave a register name on the stack. Only NUM freezes its value.
 		{ "9,rbx,=,7,rdx,=,rcx,?{,rbx,}{,rdx,},3,rbx,=,rax,=,5,rsi,=", "7,rdx,=,rcx,?{,rbx,}{,rdx,},3,rbx,=,rax,=" },
@@ -880,7 +902,8 @@ static bool test_dfg_mba_review_compatibility(void) {
 	r_anal_set_reg_profile (anal, NULL);
 	const char *alias = "w1,w0,=,w0,w0,+=,w0,x0,=";
 	const int endians[] = { R_SYS_ENDIAN_BIG, R_SYS_ENDIAN_NONE, R_SYS_ENDIAN_MIDDLE, R_SYS_ENDIAN_BI };
-	for (size_t i = 0; i < R_ARRAY_SIZE (endians); i++) {
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (endians); i++) {
 		r_reg_set_endian (anal->reg, endians[i]);
 		mu_assert_true (filter_is (anal, alias, "x0", alias), "no low-word assumption for non-little endian");
 	}
@@ -904,6 +927,540 @@ static bool test_dfg_mba_machine_cone(void) {
 	mu_end;
 }
 
+static bool test_dfg_mba_projection_effects(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	const char *update = "7,r9,=,rcx,rbx,=[8],3,rbx,+=[4],rbx,[8],rax,=";
+	mu_assert_true (filter_is (anal, update, "rax", "rcx,rbx,=[8],3,rbx,+=[4],rbx,[8],rax,="), "live update needs both stores");
+	mu_assert_true (filter_is (anal, "7,r9,=,rcx,rbx,=[8],3,rbx,+=[4],rcx,rax,=", "rax", "rcx,rax,="), "dead update");
+	const char *trap = "7,r9,=,0,rbx,/=[8],rcx,rax,=";
+	mu_assert_true (filter_is (anal, trap, "rax", trap), "potentially trapping update");
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "xzr,?{,1,x0,=,}{,2,x0,=,}", "x0", "0x2,x0,="), "constant profile register");
+	mu_assert_true (filter_is (anal, "wzr,w1,+,w1,-,w0,=,w0,x0,=", "x0", "0x0,x0,="), "constant low word");
+	const char *write = "7,x9,=,x1,xzr,=,xzr,x0,=";
+	mu_assert_true (filter_is (anal, write, "x0", write), "constant is not a destination");
+	const char *safe = "7,x9,=,x1,!,?{,0,x0,=,}{,x1,x2,/,x0,=,}";
+	mu_assert_true (filter_is (anal, safe, "x0", "x1,!,?{,0,x0,=,}{,x1,x2,/,x0,=,}"), "nonzero divisor on else arm");
+	mu_assert_true (filter_is (anal, "7,x9,=,x1,?{,x1,x2,%,x0,=,}", "x0", "x1,?{,x1,x2,%,x0,=,}"), "nonzero on true arm");
+	const char *alias = "7,x9,=,x1,!,?{,0,x0,=,}{,0,w1,=,x1,x2,/,x0,=,}";
+	mu_assert_true (filter_is (anal, alias, "x0", alias), "intervening alias write invalidates test");
+	const char *wrong = "7,x9,=,x1,?{,0,x0,=,}{,x1,x2,/,x0,=,}";
+	mu_assert_true (filter_is (anal, wrong, "x0", wrong), "wrong arm does not establish nonzero");
+	const char *shift = "7,x9,=,x1,!,?{,1,}{,0,},x3,=,64,x1,%,x2,<<,x0,=";
+	mu_assert_true (filter_is (anal, shift, "x0", "64,x1,%,x2,<<,x0,="), "nonzero modulus across a join");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_lifted_words(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	const char *expr = "x1,x2,+,x3,=,x3,x4,|,x3,x4,&,*,x3,-1,^,x4,&,x4,-1,^,x3,&,*,+,x0,=";
+	const char *expected = "x1,x2,+,x4,*,x0,=";
+	mu_assert_true (filter_is (anal, expr, "x0", expected), "carry word shared by both nonlinear products");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned i, j;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+			r_reg_setv (anal->reg, "x1", values[i]);
+			r_reg_setv (anal->reg, "x2", 1);
+			r_reg_setv (anal->reg, "x4", values[j]);
+			mu_assert_true (r_esil_parse (esil, expr), expr);
+			const ut64 result = r_reg_getv (anal->reg, "x0");
+			mu_assert_eq (result, (values[i] + 1) * values[j], expr);
+			r_reg_setv (anal->reg, "x0", ~result);
+			mu_assert_true (r_esil_parse (esil, expected), expected);
+			mu_assert_eq (r_reg_getv (anal->reg, "x0"), result, expected);
+			mu_assert_eq (esil->stackptr, 0, expr);
+		}
+	}
+	r_esil_free (esil);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_bounded_extraction(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Rejected expansions used to exhaust the node budget before cancellation.
+	const char *expr = "x2,x1,^,-1,^,x2,x1,^,-1,^,7,*,*,"
+		"x2,-1,^,x1,|,x2,x1,^,-1,^,49,*,*,"
+		"x1,-1,^,x2,x1,^,-1,^,77,*,*,"
+		"x2,-1,^,x1,|,-1,^,x2,x1,^,-1,^,14,*,*,"
+		"x2,x1,|,-1,^,x2,x1,^,-1,^,140,*,*,"
+		"x2,x1,^,x2,x1,^,-1,^,98,*,*,"
+		"x2,-1,^,x1,&,x2,x1,^,-1,^,42,*,*,"
+		"x2,x1,&,x2,x1,^,-1,^,63,*,*,-,+,+,-,-,-,-,x0,=";
+	mu_assert_true (filter_is (anal, expr, "x0", "x2,x1,^,0x7,*,0x7,+,x0,="), "bounded extraction preserves cancellation");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_word_polynomial(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Each expanded product is a multiple of
+	// (x | y) + (x & y) - x - y, which is zero in the word ring.
+	// The terms are interleaved so no local subtree exposes the identity.
+	const char *expr = "x2,x1,^,x2,x2,x1,|,-1,^,18446744073709551585,*,*,x2,x1,&,x2,x1,|,-1,^,31,*,*,"
+		"x2,x1,|,x2,7,*,*,x2,x1,&,x2,7,*,*,x2,x1,|,x2,x1,^,31,*,*,x1,x2,x1,|,-1,^,"
+		"18446744073709551585,*,*,x1,x2,x1,|,18446744073709551591,*,*,x2,x1,&,x2,-1,^,"
+		"x1,|,31,*,*,x2,x2,-1,^,x1,|,18446744073709551585,*,*,x1,x2,x1,^,"
+		"18446744073709551585,*,*,x2,x1,|,x2,x1,|,-1,^,31,*,*,x2,x2,"
+		"18446744073709551609,*,*,x1,x2,-1,^,x1,|,18446744073709551585,*,*,x2,x1,&,x2,"
+		"x1,|,25,*,*,x1,x2,18446744073709551609,*,*,x2,x2,x1,^,18446744073709551585,*,"
+		"*,x2,x2,x1,|,18446744073709551591,*,*,x2,x1,&,x2,x1,^,31,*,*,x2,x1,|,x2,x1,|,"
+		"25,*,*,x2,x1,|,x2,-1,^,x1,|,31,*,*,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,x0,"
+		"=";
+	mu_assert_true (filter_is (anal, expr, "x0", "x2,x1,^,x0,="), "cancel full-word products without dropping carries");
+	mu_assert_true (filter_is (anal, "x1,x2,|,-1,^,x1,x2,&,+,x0,=", "x0", "x1,x2,^,-1,^,x0,="),
+		"extract complemented Boolean directions directly");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_uniform_recovery(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// A carry-producing word may regain exact bit locality after cancellation.
+	mu_assert_true (filter_is (anal, "x1,x1,0,-,&,x1,0,-,-,x1,&,x0,=", "x0", "0x0,x0,="),
+		"x & (B - (x & B)) vanishes for B=-x");
+	mu_assert_true (filter_is (anal, "x1,x1,1,+,&,x1,1,+,-,x1,&,x0,=", "x0", "0x0,x0,="),
+		"preserve the shared arithmetic coordinate x+1");
+	mu_assert_true (filter_is (anal, "x1,x2,+,1,+,0,-,-1,^,x0,=", "x0", "x1,x2,+,x0,="),
+		"recover the affine word after nested complement and negation");
+	mu_assert_true (filter_is (anal, "x1,x1,0,-,&,x1,2,*,0,-,&,x0,=", "x0", "0x0,x0,="),
+		"an even multiple cannot intersect the isolated low bit");
+	// An odd multiple has the opposite property: its lowest set bit
+	// remains. Check the actual interpreter on boundary words.
+	const char *odd = "x1,x1,0,-,&,x1,3,*,0,-,&,x0,=";
+	RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, odd, "x0", false, false);
+	mu_assert_true (filtered, "odd multiple result");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 6, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned i;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		r_reg_setv (anal->reg, "x1", values[i]);
+		mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), odd);
+		mu_assert_eq (r_reg_getv (anal->reg, "x0"), values[i] & (0 - values[i]), odd);
+	}
+	r_esil_free (esil);
+	r_strbuf_free (filtered);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_carry_proof(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	const char *expr = "x2,x2,x1,|,x2,x1,|,0,-,x2,x1,|,x1,-1,^,x1,&,-1,^,-1,^,0,-,+,+,0,-,^,x1,0,-,&,0,-,&,x0,=";
+	mu_assert_true (filter_is (anal, expr, "x0", "x2,x1,&,x0,="), "prove a two-word identity across all carry states");
+	// An extra high-bit term vanishes on all four rejection samples.
+	// Only the exhaustive carry proof can reject this near miss.
+	const char *near = "x2,x2,x1,|,x2,x1,|,0,-,x2,x1,|,x1,-1,^,x1,&,-1,^,-1,^,0,-,+,+,0,-,^,x1,0,-,&,0,-,&,x1,x2,&,0x8000000000000000,&,^,x0,=";
+	RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, near, "x0", false, false);
+	mu_assert_true (filtered, "near miss result");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 3, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned i, j;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+			r_reg_setv (anal->reg, "x1", values[i]);
+			r_reg_setv (anal->reg, "x2", values[j]);
+			mu_assert_true (r_esil_parse (esil, near), near);
+			const ut64 expected = r_reg_getv (anal->reg, "x0");
+			mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), near);
+			mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, near);
+		}
+	}
+	r_esil_free (esil);
+	r_strbuf_free (filtered);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_signature_partition(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Arbitrary masks cancel, leaving a complete multiword signature.
+	RStrBuf *expr = r_strbuf_new ("x1,8,*,x3,5,*,+,x1,x2,&,3,*,x1,x3,&,5,*,+,-");
+	unsigned i;
+	for (i = 0; i < 8; i++) {
+		r_strbuf_append (expr, ",x1,0x1234567890abcdef,&,x1,0x1234567890abcdef,&,-,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x1,x3,|,0xfffffffffffffffb,*,x1,x2,-1,^,&,0xfffffffffffffffd,*,+,x0,="),
+		"recover uniform coefficients across arbitrary masked cancellation");
+	// A variable product is independent as a materialized word, even
+	// though its underlying inputs also occur in the linear component.
+	const char *mixed = "x2,x1,&,3,*,x2,-1,^,x1,&,8,*,x2,-1,^,x1,|,-1,^,6,*,x2,x1,|,5,*,x2,2,*,x2,x1,-1,^,&,x2,-1,^,x1,&,*,x2,x1,|,x2,x1,&,*,+,+,-,+,+,+,x0,=";
+	mu_assert_true (filter_is (anal, mixed, "x0", "x2,x1,^,0x3,*,x2,x1,*,+,x0,="),
+		"simplify a linear component alongside an opaque product");
+	const char *separate = "x1,x2,-1,^,x1,&,x5,x4,x3,&,^,4,*,x5,x4,x3,-1,^,|,|,x5,x4,x3,&,|,x5,-1,^,x4,x3,-1,^,&,&,4,*,x5,-1,^,x4,-1,^,x3,|,|,x5,-1,^,x4,x3,&,^,x5,-1,^,x4,x3,-1,^,&,|,x4,x3,^,+,-,-,-,+,+,-,+,-,x0,=";
+	mu_assert_true (filter_is (anal, separate, "x0",
+		"x2,x1,&,x4,x5,^,0xfffffffffffffffd,*,x4,x5,^,x3,&,+,-,x0,="),
+		"partition a five-word signature into two independent supports");
+	mu_assert_true (filter_is (anal, "x2,x1,0,-,x1,&,0,-,x1,&,^,x0,=", "x0", "x1,x2,^,x0,="),
+		"remove an isolated-low-bit mask inside an enclosing XOR");
+	// A high-bit-only difference is not uniform over the word.
+	r_strbuf_set (expr, "x1,8,*,x3,5,*,+,x1,x2,&,3,*,x1,x3,&,5,*,+,-");
+	for (i = 0; i < 8; i++) {
+		r_strbuf_append (expr, ",x1,0x1234567890abcdef,&,x1,0x1234567890abcdef,&,-,+");
+	}
+	r_strbuf_append (expr, ",x3,0x8000000000000000,&,+,x0,=");
+	RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, r_strbuf_get (expr), "x0", false, false);
+	mu_assert_true (filtered, "nonuniform near miss result");
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	unsigned j, k;
+	for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+		for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+			for (k = 0; k < R_ARRAY_SIZE (values); k++) {
+				r_reg_setv (anal->reg, "x1", values[i]);
+				r_reg_setv (anal->reg, "x2", values[j]);
+				r_reg_setv (anal->reg, "x3", values[k]);
+				mu_assert_true (r_esil_parse (esil, r_strbuf_get (expr)), "original nonuniform trace");
+				const ut64 expected = r_reg_getv (anal->reg, "x0");
+				mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), "filtered nonuniform trace");
+				mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, "preserve the highest bit");
+			}
+		}
+	}
+	r_esil_free (esil);
+	r_strbuf_free (filtered);
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+// A sum of weighted Boolean words is cancelled by its complete minterm
+// expansion, rather than by adjacent identical subexpressions.
+static void mba_hybrid_test_tail(RStrBuf *expr) {
+	static const struct {
+		const char *expr;
+		unsigned table;
+	} terms[] = {
+		{ "x1,x2,|", 0xee },
+		{ "x1,x2,^", 0x66 },
+		{ "x1,x3,^,x2,&", 0x48 },
+		{ "x1,x2,|,x3,&,-1,^", 0x1f },
+		{ "x1,x2,&,x3,^", 0x78 },
+		{ "x1,-1,^,x3,&,x2,|", 0xdc },
+		{ "x1,x2,x3,|,-1,^,^", 0xa9 },
+		{ "x1,x2,-1,^,|,x3,&", 0xb0 },
+	};
+	ut64 coef[8] = {0};
+	unsigned i, r;
+	for (i = 0; i < 24; i++) {
+		const unsigned j = i % R_ARRAY_SIZE (terms), w = 7 * i + 3;
+		r_strbuf_appendf (expr, ",%s,%u,*,+", terms[j].expr, w);
+		for (r = 0; r < 8; r++) {
+			coef[r] += ((terms[j].table >> r) & 1)? w: 0;
+		}
+	}
+	for (r = 0; r < 8; r++) {
+		if (!coef[r]) {
+			continue;
+		}
+		unsigned k;
+		for (k = 0; k < 3; k++) {
+			r_strbuf_appendf (expr, ",x%u", k + 1);
+			if (!(r & (1U << k))) {
+				r_strbuf_append (expr, ",-1,^");
+			}
+		}
+		r_strbuf_appendf (expr, ",&,&,0x%"PFMT64x",*,+", (ut64)(0 - coef[r]));
+	}
+}
+
+static bool test_dfg_mba_hybrid_stream(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// (x&y)*(x|y)+(x&~y)*(~x&y) is x*y over the whole word,
+	// including carries. A third input appears after that product.
+	const char *product = "x1,x2,&,x1,x2,|,*,x1,x2,-1,^,&,x1,-1,^,x2,&,*,+,x1,x3,^,3,*,+";
+	RStrBuf *expr = r_strbuf_new (product);
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x1,x3,^,0x3,*,x1,x2,*,+,x0,="), "preserve quadratic products while cancelling long linear components");
+	r_strbuf_set (expr, "x2,x1,x2,^,x1,x2,&,2,*,+,-,x3,^");
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x3,^,x0,="),
+		"recover a bit-local word from uniform affine coefficients before a Boolean operation");
+	// A later fifth input extends the existing quadratic basis; both
+	// its new coefficients and bit-local recovery must be initialized.
+	r_strbuf_set (expr, "x1,x2,&,x1,x2,|,*,x1,x2,-1,^,&,x1,-1,^,x2,&,*,+,x3,x4,^,3,*,+,x5,5,*,+");
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x3,x4,^,0x3,*,x5,0x5,*,+,x1,x2,*,+,x0,="), "extend a live quadratic basis to five inputs");
+	r_strbuf_set (expr, "x1,x2,&,x1,x2,|,*,x1,x2,-1,^,&,x1,-1,^,x2,&,*,+,x3,x4,^,3,*,+,x4,x3,x4,+,-,x5,^,+");
+	mba_hybrid_test_tail (expr);
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0",
+		"x3,x4,^,0x3,*,x3,x5,^,+,x1,x2,*,+,x0,="), "recover a Boolean word after a new input extends its basis");
+	// Neither degree three nor an arbitrary one-bit perturbation may be
+	// mistaken for one of the admitted uniform quadratic signatures.
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	static const ut64 values[] = { 0, 1, 2, 0x7fffffffffffffffULL, 0x8000000000000000ULL, UT64_MAX };
+	static const char *suffix[] = { ",x3,*,x0,=", ",x2,0x8000000000000000,&,+,x0,=" };
+	unsigned i, j, k, t;
+	for (t = 0; t < R_ARRAY_SIZE (suffix); t++) {
+		r_strbuf_set (expr, product);
+		mba_hybrid_test_tail (expr);
+		r_strbuf_append (expr, suffix[t]);
+		RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, r_strbuf_get (expr), "x0", false, false);
+		mu_assert_true (filtered, "unsupported mixed expression result");
+		for (i = 0; i < R_ARRAY_SIZE (values); i++) {
+			for (j = 0; j < R_ARRAY_SIZE (values); j++) {
+				for (k = 0; k < R_ARRAY_SIZE (values); k++) {
+					r_reg_setv (anal->reg, "x1", values[i]);
+					r_reg_setv (anal->reg, "x2", values[j]);
+					r_reg_setv (anal->reg, "x3", values[k]);
+					mu_assert_true (r_esil_parse (esil, r_strbuf_get (expr)), "original mixed expression");
+					const ut64 expected = r_reg_getv (anal->reg, "x0");
+					mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), "filtered mixed expression");
+					mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, "conservative mixed fallback");
+				}
+			}
+		}
+		r_strbuf_free (filtered);
+	}
+	r_esil_free (esil);
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_lazy_masked(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	// Cancel a long sum of masked bit-local words in a different order.
+	// Larger cases cross the former sorted-form capacity and exercise
+	// the indexed coefficient map without falling back to dense columns.
+	static const unsigned counts[] = {64, 280, 768};
+	RStrBuf *expr = r_strbuf_new (NULL);
+	unsigned t, i, j;
+	for (t = 0; t < R_ARRAY_SIZE (counts); t++) {
+		r_strbuf_set (expr, "x1,x2,^");
+		for (i = 0; i < counts[t]; i++) {
+			const ut64 a = (i + 1) * 0x9e3779b97f4a7c15ULL;
+			const ut64 b = (i + 3) * 0xd1b54a32d192ed03ULL;
+			r_strbuf_appendf (expr, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,%u,*,+", a, b, i + 1);
+		}
+		for (j = counts[t]; j-- > 0;) {
+			const ut64 a = (j + 1) * 0x9e3779b97f4a7c15ULL;
+			const ut64 b = (j + 3) * 0xd1b54a32d192ed03ULL;
+			r_strbuf_appendf (expr, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,0x%"PFMT64x",*,+",
+				a, b, (ut64)(0 - (ut64)(j + 1)));
+		}
+		r_strbuf_append (expr, ",x0,=");
+		mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+			"exact indexed sparse cancellation");
+	}
+	// Both operands are large indexed maps. Exercise storage reuse,
+	// full-map scalar multiplication, subtraction and cancellation.
+	RStrBuf *sum = r_strbuf_new ("0");
+	for (i = 0; i < 600; i++) {
+		const ut64 a = (i + 1) * 0x9e3779b97f4a7c15ULL;
+		const ut64 b = (i + 3) * 0xd1b54a32d192ed03ULL;
+		r_strbuf_appendf (sum, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,%u,*,+", a, b, i + 1);
+	}
+	r_strbuf_set (expr, r_strbuf_get (sum));
+	r_strbuf_append (expr, ",0x8000000000000000,*,");
+	r_strbuf_append (expr, r_strbuf_get (sum));
+	r_strbuf_append (expr, ",0x8000000000000000,*,-,x1,x2,^,+,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"merge and subtract independently scaled large coefficient maps");
+	r_strbuf_free (sum);
+	// More distinct tables than the indexed pool can admit. The
+	// bounded dense fallback must still produce the correct word.
+	r_strbuf_set (expr, "x1,x2,^");
+	for (i = 1; i <= 1040; i++) {
+		r_strbuf_appendf (expr, ",x1,0x%x,&,3,*,+", i);
+	}
+	for (i = 1040; i > 0; i--) {
+		r_strbuf_appendf (expr, ",x1,0x%x,&,0xfffffffffffffffd,*,+", i);
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"preserve exact fallback when the indexed table pool is full");
+	r_strbuf_set (expr, "x1,x2,^");
+	for (i = 0; i < 40; i++) {
+		r_strbuf_append (expr, ",x3,0x123456789abcdef0,^,+,x3,0x123456789abcdef0,^,-1,^,+,1,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"complemented table weights cancel modulo the complete word");
+	// Adjacent Boolean reductions can reuse the decoded table directly.
+	// A masked right-nested expression exercises both constants and tables.
+	r_strbuf_set (expr, "x1,x2,^");
+	for (i = 0; i < 64; i++) {
+		r_strbuf_append (expr, ",x1,x2,x3,0xabc,&,|,^,x1,x2,x3,0xabc,&,|,^,-,+");
+	}
+	r_strbuf_append (expr, ",x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"preserve right-nested Boolean reductions through cancellation");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static void append_mba_frame_term(RStrBuf *expr, unsigned i, ut64 c) {
+	const ut64 a = (i + 1) * 0x9e3779b97f4a7c15ULL;
+	const ut64 b = (i + 3) * 0xd1b54a32d192ed03ULL;
+	r_strbuf_appendf (expr, ",x1,0x%"PFMT64x",&,x2,0x%"PFMT64x",|,x3,^,&,0x%"PFMT64x",*,+", a, b, c);
+}
+
+static bool test_dfg_mba_scale_frames(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	RStrBuf *expr = r_strbuf_new ("0");
+	RStrBuf *flat = r_strbuf_new ("0");
+	unsigned i;
+	// Interleave odd frame changes with independent incoming terms.
+	// An even multiplier forces exact nonunit materialization on the
+	// next addition, not an invalid modular inverse.
+	for (i = 0; i < 256; i++) {
+		append_mba_frame_term (expr, i, i + 1);
+		r_strbuf_append (expr, i == 190? ",2,*": ",3,*");
+	}
+	ut64 scale = 1;
+	for (i = 256; i-- > 0;) {
+		scale *= i == 190? 2: 3;
+		append_mba_frame_term (flat, i, (i + 1) * scale);
+	}
+	r_strbuf_append (expr, ",");
+	r_strbuf_append (expr, r_strbuf_get (flat));
+	r_strbuf_append (expr, ",-,x1,x2,^,+,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"odd coordinate inverses and even nonunit normalization");
+
+	// 704 distinct terms multiplied thousands of times: the former
+	// per-coefficient budget exhausted before the cancellation.
+	r_strbuf_set (expr, "0");
+	r_strbuf_set (flat, "0");
+	for (i = 0; i < 704; i++) {
+		append_mba_frame_term (expr, i, i + 1);
+	}
+	scale = 1;
+	for (i = 0; i < 3328; i++) {
+		r_strbuf_append (expr, ",3,*");
+		scale *= 3;
+	}
+	for (i = 704; i-- > 0;) {
+		append_mba_frame_term (flat, i, (i + 1) * scale);
+	}
+	r_strbuf_append (expr, ",");
+	r_strbuf_append (expr, r_strbuf_get (flat));
+	r_strbuf_append (expr, ",-,x1,x2,^,+,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,x2,^,x0,="),
+		"defer and combine thousands of whole-form scalar factors");
+
+	// A nonzero even coordinate frame can annihilate all stored
+	// coefficients individually. The following bitwise use must see zero.
+	r_strbuf_set (expr, "0");
+	for (i = 0; i < 704; i++) {
+		append_mba_frame_term (expr, i, 2 * (i + 1));
+	}
+	r_strbuf_append (expr, ",3,*,5,*,7,*,9,*,0x8000000000000000,*,x2,^,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x2,x0,="),
+		"normalize annihilated coefficients before bitwise use");
+	r_strbuf_free (flat);
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_lane_collision(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	// x0 and x1 share a hashed lane but not bytes. x3 straddles
+	// the boundary and really overlaps x1, despite their different bases.
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr x0 .64 0 0\ngpr x1 .64 512 0\ngpr x2 .64 8 0\ngpr x3 .64 508 0\n"),
+		"custom collision profile");
+	static const char *cases[] = {
+		"1,x1,=,x0,x1,+,x0,=",
+		"0x1122334455667788,x3,=,x1,x0,=",
+	};
+	REsilOptions opt = r_esil_options (anal->reg, &anal->iob);
+	REsil *esil = r_esil_new (&opt);
+	unsigned i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		RStrBuf *filtered = r_anal_esil_dfg_filter_expr (anal, cases[i], "x0", false, false);
+		mu_assert_true (filtered, "filtered collision case");
+		r_reg_setv (anal->reg, "x0", 0x1122);
+		r_reg_setv (anal->reg, "x1", 0x123456789abcdef0ULL);
+		mu_assert_true (r_esil_parse (esil, cases[i]), "original collision case");
+		const ut64 expected = r_reg_getv (anal->reg, "x0");
+		r_reg_setv (anal->reg, "x0", 0x1122);
+		r_reg_setv (anal->reg, "x1", 0x123456789abcdef0ULL);
+		mu_assert_true (r_esil_parse (esil, r_strbuf_get (filtered)), "optimized collision case");
+		mu_assert_eq (r_reg_getv (anal->reg, "x0"), expected, "hash collisions do not imply aliasing");
+		r_strbuf_free (filtered);
+	}
+	r_esil_free (esil);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
 static bool test_dfg_mba_long_projection(void) {
 	RIO *io;
 	RAnal *anal = dfg_anal_new (&io);
@@ -911,38 +1468,275 @@ static bool test_dfg_mba_long_projection(void) {
 	r_anal_set_bits (anal, 64);
 	r_anal_set_reg_profile (anal, NULL);
 	RStrBuf *expr = r_strbuf_new (NULL);
-	for (int i = 0; i < 200; i++) {
+	int i;
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	const char *suffix = "x1,x0,=,x0,x0,^,x0,=";
 	r_strbuf_append (expr, suffix);
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "project long dead register stores");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 200; i++) {
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	suffix = "0x1234,x1,=[8],0xab,2,x1,+,=[1],x1,[8],x0,=";
 	r_strbuf_append (expr, suffix);
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "preserve overlapping memory writes");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 200; i++) {
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	r_strbuf_append (expr, "x1,[8],x0,=,0x9,x1,=[8]");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,[8],x0,="), "retain load and discard later store");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 200; i++) {
+	for (i = 0; i < 200; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
-	r_strbuf_append (expr, "x1,?{,2,x0,=,}{,3,x0,=,}");
-	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "do not project unbounded branch");
+	suffix = "x1,?{,2,x0,=,}{,3,x0,=,}";
+	r_strbuf_append (expr, suffix);
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", suffix), "keep both arms of a live branch");
+	r_strbuf_append (expr, ",x1,?{,x2,}{,x3,},x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "x1,?{,x2,}{,x3,},x0,="), "drop dead branch before a stack select");
+	r_strbuf_append (expr, ",x1,?{,1,?{,x2,[8],x0,=,},}{,3,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "preserve conditional memory inside a constant arm");
 	r_strbuf_set (expr, "");
-	for (int i = 0; i < 1363; i++) {
+	for (i = 0; i < 1363; i++) {
 		r_strbuf_append (expr, "1,x9,+=,");
 	}
 	r_strbuf_append (expr, "x1,x0,=,x0,x0,^,x0,=");
 	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "preserve traces beyond projection cap");
+	r_strbuf_append (expr, ",x1,?{,2,x0,=,}{,3,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", r_strbuf_get (expr)), "do not project unbounded branch");
+	r_strbuf_set (expr, "");
+	for (i = 0; i < 200; i++) {
+		r_strbuf_append (expr, "1,x9,+=,");
+	}
+	r_strbuf_append (expr, "8,31,&,?{,3,x0,=,1,8,31,&,-,!,?{,9,x0,=,},}{,1,x0,=,}");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "3,x0,="), "resolve nested constant guards");
+	r_anal_use (anal, "x86");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_strbuf_set (expr, "");
+	for (i = 0; i < 100; i++) {
+		r_strbuf_append (expr, "1,r9,+=,$p,pf,:=,0,cf,:=,");
+	}
+	r_strbuf_append (expr, "0x8000000000000000,rbx,=,63,$s,sf,:=,$z,zf,:=,sf,rax,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rax", "0x8000000000000000,rbx,=,63,$s,sf,:=,sf,rax,="), "keep hidden flag producer");
+	r_strbuf_append (expr, ",1,?{,0,rax,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rax", r_strbuf_get (expr)), "incomplete trace is not a proof");
 	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_trace_signext(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	static const struct {
+		const char *suffix, *expected;
+	} cases[] = {
+		{ "0x80,rax,=,8,al,~,rdx,=", "0xffffffffffffff80,rdx,=" },
+		{ "0x80,rax,=,0,al,~,rdx,=", "0x0,rdx,=" },
+		{ "0x80,rax,=,64,rax,~,rdx,=", "0x80,rdx,=" },
+		{ "0x80,rax,=,65,rax,~,rdx,=", "0x80,rdx,=" },
+		// A reference observes the write at consumption, NUM snapshots it.
+		{ "rax,0x80,rax,=,8,SWAP,~,rdx,=", "0xffffffffffffff80,rdx,=" },
+		{ "rax,NUM,0x80,rax,=,8,SWAP,~,rdx,=", "rax,NUM,8,SWAP,~,rdx,=" },
+		{ "0x80,rax,=,8,rbx,~,rdx,=", "8,rbx,~,rdx,=" },
+		{ "0x80,rax,=,8,rbx,=,rbx,al,~,rdx,=", "0xffffffffffffff80,rdx,=" },
+		{ "0x80,rax,=,1,ah,=,16,rax,~,rdx,=", "0x80,rax,=,1,ah,=,16,rax,~,rdx,=" },
+	};
+	int i, j;
+	RStrBuf *expr = r_strbuf_new (NULL);
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		r_strbuf_set (expr, "");
+		for (j = 0; j < 200; j++) {
+			r_strbuf_append (expr, "1,r15,+=,");
+		}
+		r_strbuf_append (expr, cases[i].suffix);
+		mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rdx", cases[i].expected), "precise sign extension and register references");
+	}
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	r_strbuf_set (expr, "");
+	for (j = 0; j < 200; j++) {
+		r_strbuf_append (expr, "1,x29,+=,");
+	}
+	r_strbuf_append (expr, "0x80000000,x1,=,32,w1,~,x0,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "x0", "0xffffffff80000000,x0,="), "wide ARM sign extension");
+	r_strbuf_free (expr);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_signext_demand(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	static const struct {
+		const char *expr, *reg, *expected;
+	} cases[] = {
+		{ "0x80,rax,=,8,al,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0xffffff00,rax,&,8,SWAP,~,rdx,=", "rdx", "0x0,rdx,=" },
+		{ "0xffffff00,rax,&,0x80,|,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0xffffff00,rax,&,0x7f,|,1,+,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0xff00,rax,&,16,SWAP,~,rdx,=", "rdx", "0xff00,rax,&,16,SWAP,~,rdx,=" },
+		// The count in a low-word projection is not its complete register.
+		{ "0x100000008,rbx,=,rbx,eax,~,edx,=", "edx", "0x100000008,rbx,=,rbx,eax,~,edx,=" },
+		{ "rax,NUM,0x80,rax,=,8,SWAP,~,rdx,=", "rdx", "rax,NUM,8,SWAP,~,rdx,=" },
+		{ "rax,0x80,rax,=,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "8,al,~,rdx,=", "rdx", "8,al,~,rdx,=" },
+		{ "0,rax,~,rdx,=", "rdx", "0x0,rdx,=" },
+		{ "0x1234,rax,=,65,rax,~,rdx,=", "rdx", "0x1234,rdx,=" },
+		{ "0x1234,rax,=,8,ah,~,rdx,=", "rdx", "0x12,rdx,=" },
+		{ "0x80,eax,=,8,rax,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0x11223344,rax,=,0xaa,ah,=,16,rax,~,rdx,=", "rdx", "0xffffffffffffaa44,rdx,=" },
+		{ "0x80,al,=,0x7f,ah,=,16,rax,~,rdx,=", "rdx", "0x7f80,rdx,=" },
+		{ "0x1234,rax,=,rbx,al,=,8,rax,~,rdx,=", "rdx", "0x1234,rax,=,rbx,al,=,8,rax,~,rdx,=" },
+		{ "0x80,eax,=,rax,NUM,0,rax,=,8,SWAP,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+		{ "0x80,eax,=,$z,zf,:=,8,rax,~,rdx,=", "rdx", "0xffffffffffffff80,rdx,=" },
+	};
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (filter_is (anal, cases[i].expr, cases[i].reg, cases[i].expected),
+			"exact demanded bits and unproved counts");
+	}
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "0xffffff00,x1,&,0x80,|,8,SWAP,~,x0,=", "x0", "0xffffffffffffff80,x0,="),
+		"ARM demanded sign bit");
+	mu_assert_true (filter_is (anal, "0x80000000,w1,=,32,x1,~,x0,=", "x0", "0xffffffff80000000,x0,="),
+		"known low word suffices for sign extension");
+	mu_assert_true (filter_is (anal, "0x123456789abcdef0,x1,=,0x89abcdef,w1,=,64,x1,~,x0,=", "x0", "0x1234567889abcdef,x0,="),
+		"preserve known high word when assigning a low alias");
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr x0 .64 .56 0\ngpr x1 .16 .64 0\ngpr x2 .64 .192 0\n"), "cross-lane alias profile");
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "0x1122334455667788,x0,=,0x99aa,x1,=,24,x0,~,x2,=", "x2",
+		"0xffffffffff99aa88,x2,="), "an overlapping write straddles physical lanes");
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr x0 .64 .0 0\ngpr x1 .1 .0 0\ngpr x2 .64 .64 0\n"), "one-bit alias profile");
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "2,x1,=,1,x0,~,x2,=", "x2",
+		"0xffffffffffffffff,x2,="), "one-bit writes use truthiness");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_live_bitmap(void) {
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	// The retained run crosses bitmap word boundaries; a sparse dead
+	// prefix and suffix cannot appear in the result.
+	RStrBuf *expr = r_strbuf_new ("");
+	RStrBuf *live = r_strbuf_new ("");
+	int i;
+	for (i = 0; i < 22; i++) {
+		r_strbuf_append (expr, "1,rdx,=,");
+	}
+	for (i = 0; i < 28; i++) {
+		if (i) {
+			r_strbuf_append (live, ",");
+		}
+		r_strbuf_append (live, "1,rax,ASR,rax,=");
+	}
+	r_strbuf_append (expr, r_strbuf_get (live));
+	r_strbuf_append (expr, ",2,rdx,=");
+	mu_assert_true (filter_is (anal, r_strbuf_get (expr), "rax", r_strbuf_get (live)),
+		"retained bitmap run across several words");
+	mu_assert_true (filter_is (anal, "7,rax,=,3,rax,+,rax,=", "rax", "0xa,rax,="),
+		"a single explicit folded operation proves the target constant");
+	r_strbuf_free (expr);
+	r_strbuf_free (live);
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_decoded_operands(void) {
+	static const struct {
+		const char *expr, *expected;
+	} cases[] = {
+		// The plain register is read at the load. The sum reads it before the write.
+		{ "1,rbx,=,rbx,2,rbx,=,[8],rax,=", "rbx,2,rbx,=,[8],rax,=" },
+		{ "1,rbx,=,4,rbx,+,2,rbx,=,[8],rax,=", "1,rbx,=,4,rbx,+,[8],rax,=" },
+		{ "8,rbx,+,1,rbx,+=,[8],rax,=", "8,rbx,+,[8],rax,=" },
+		{ "rbx,1,rbx,+=,[8],rax,=", NULL },
+		{ "1,rbx,=,3,rbx,*=,2,rcx,=,rbx,[8],rax,=", "1,rbx,=,3,rbx,*=,rbx,[8],rax,=" },
+		{ "1,rbx,=,2,rbx,+=,$z,rax,=", NULL },
+		{ "1,rbp,8,+,=[4],4,rbp,-,[4],rax,=", "4,rbp,-,[4],rax,=" },
+		{ "1,0x00aB,rbp,+,=[2],0xAD,rbp,+,[4],rax,=", "0xAD,rbp,+,[4],rax,=" },
+		{ "1,rbp,=[8],-1,rbp,+,[4],rax,=", NULL },
+		{ "1,rbx,=,3,rbx,+=x,rbx,[4],rax,=", NULL },
+		{ "0x002G,rbx,+,rbx,=,1,rax,=", NULL },
+		{ "1,rax,=,rcx,?{,0,rcx,=,rcx,rdx,/,rax,=,}", NULL },
+	};
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (filter_is (anal, cases[i].expr, "rax", cases[i].expected? cases[i].expected: cases[i].expr),
+			cases[i].expr);
+	}
+	const char *expr = "1,rbx,=[8],8,rbx,+,[4],rax,=";
+	mu_assert_true (filter_is (anal, expr, "rax", "8,rbx,+,[4],rax,="), "full-width base");
+	mu_assert_true (r_reg_set_profile_string (anal->reg,
+		"gpr rax .64 .0 0\ngpr rbx .32 .64 0\n"), "replace profile with narrower base");
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, expr, "rax", expr), "do not reuse a stale profile");
+	r_anal_free (anal);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool test_dfg_mba_memory_bytes(void) {
+	static const struct {
+		const char *expr, *expected;
+	} cases[] = {
+		{ "1,0x20,rbp,+,=[8],0x10,rbp,+,[8],rax,=", "0x10,rbp,+,[8],rax,=" },
+		{ "1,0x10,rbp,+,=[8],0x10,rbp,+,[8],rax,=", NULL },
+		{ "1,0x10,rbp,+,=[8],2,0x10,rbp,+,=[4],3,0x14,rbp,+,=[4],0x10,rbp,+,[8],rax,=",
+			"2,0x10,rbp,+,=[4],3,0x14,rbp,+,=[4],0x10,rbp,+,[8],rax,=" },
+		{ "1,0xfffffffffffffff8,rbp,+,=[8],0,rbp,+,[8],rax,=", "0,rbp,+,[8],rax,=" },
+		{ "1,0x20,rbp,+,=[8],0x10,rsp,+,[8],rax,=", NULL },
+		{ "1,0x20,rbp,+,=[8],0x10,rbp,+=,0x10,rbp,+,[8],rax,=", NULL },
+		{ "1,0x20,rbp,+,=[8],1,bp,=,0x10,rbp,+,[8],rax,=", NULL },
+		{ "1,0x10,rbp,+,=[8],2,0x10,rbp,+,+=[8],0x14,rbp,+,[4],rax,=", NULL },
+	};
+	RIO *io;
+	RAnal *anal = dfg_anal_new (&io);
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (filter_is (anal, cases[i].expr, "rax", cases[i].expected? cases[i].expected: cases[i].expr),
+			cases[i].expr);
+	}
+	r_anal_use (anal, "arm");
+	r_anal_set_bits (anal, 64);
+	r_anal_set_reg_profile (anal, NULL);
+	r_reg_set_endian (anal->reg, R_SYS_ENDIAN_LITTLE);
+	mu_assert_true (filter_is (anal, "1,0x20,x1,+,=[8],0x10,x1,+,[8],x0,=", "x0", "0x10,x1,+,[8],x0,="),
+		"ARM byte ranges with a common unchanged base");
 	r_anal_free (anal);
 	r_io_free (io);
 	mu_end;
@@ -959,7 +1753,23 @@ int main(int argc, char **argv) {
 	mu_run_test (test_dfg_mba_stream);
 	mu_run_test (test_dfg_mba_semilinear);
 	mu_run_test (test_dfg_mba_machine_cone);
+	mu_run_test (test_dfg_mba_lifted_words);
+	mu_run_test (test_dfg_mba_bounded_extraction);
+	mu_run_test (test_dfg_mba_word_polynomial);
+	mu_run_test (test_dfg_mba_uniform_recovery);
+	mu_run_test (test_dfg_mba_carry_proof);
+	mu_run_test (test_dfg_mba_signature_partition);
+	mu_run_test (test_dfg_mba_hybrid_stream);
+	mu_run_test (test_dfg_mba_lazy_masked);
+	mu_run_test (test_dfg_mba_scale_frames);
+	mu_run_test (test_dfg_mba_lane_collision);
 	mu_run_test (test_dfg_mba_long_projection);
+	mu_run_test (test_dfg_mba_trace_signext);
+	mu_run_test (test_dfg_mba_signext_demand);
+	mu_run_test (test_dfg_mba_live_bitmap);
+	mu_run_test (test_dfg_mba_decoded_operands);
+	mu_run_test (test_dfg_mba_memory_bytes);
+	mu_run_test (test_dfg_mba_projection_effects);
 	mu_run_test (test_dfg_mba_guarded);
 	mu_run_test (test_dfg_mba_low_word);
 	mu_run_test (test_dfg_mba_memory);

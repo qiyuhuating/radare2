@@ -528,3 +528,40 @@ ERROR: Usage: aegf <expr> <reg>
 ERROR: Usage: aegf <expr> <reg>
 EOF2
 RUN
+
+NAME=aegf uses the profile zero register and guarded divisor on MIPS
+FILE=--
+ARGS=-a mips -b 64
+CMDS=<<EOF
+aegf zero,?{,1,a0,=,}{,2,a0,=,} a0
+aegf 7,a3,=,a1,!,?{,0,a0,=,}{,a1,a2,/,a0,=,} a0
+EOF
+EXPECT=<<EOF
+0x2,a0,=
+a1,!,?{,0,a0,=,}{,a1,a2,/,a0,=,}
+EOF
+RUN
+
+NAME=aegf uses the profile zero register on LoongArch
+FILE=--
+ARGS=-a loongarch -b 64
+CMDS=<<EOF
+aegf zero,?{,1,a0,=,}{,2,a0,=,} a0
+aegf 7,a3,=,a1,!,?{,0,a0,=,}{,a1,a2,/,a0,=,} a0
+EOF
+EXPECT=<<EOF
+0x2,a0,=
+a1,!,?{,0,a0,=,}{,a1,a2,/,a0,=,}
+EOF
+RUN
+
+NAME=aegf preserves carries across nonlinear Boolean products
+FILE=--
+ARGS=-a arm -b 64
+CMDS=<<EOF
+"aegf x1,x2,*,x3,=,x3,x4,|,x3,x4,&,*,x3,-1,^,x4,&,x4,-1,^,x3,&,*,+,x0,= x0"
+EOF
+EXPECT=<<EOF
+x1,x2,*,x4,*,x0,=
+EOF
+RUN
